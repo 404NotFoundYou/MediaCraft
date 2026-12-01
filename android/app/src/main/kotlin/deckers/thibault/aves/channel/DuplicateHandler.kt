@@ -10,6 +10,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.job
 import kotlinx.coroutines.cancel
 
 class DuplicateHandler(
@@ -25,10 +26,11 @@ class DuplicateHandler(
         when (call.method) {
             "verifySelection" -> verifySelection(call, result)
             "verifySimilarSelection" -> verifySimilarSelection(call, result)
-            "scan", "scanSimilar", "scanStatus", "scanHistory", "cancel", "samplePreview" -> scope.launch {
+            "scan", "scanSimilar", "scanStatus", "scanHistory", "discardScanUpload", "cancel", "samplePreview" -> scope.launch {
                 try {
                     val value: Any? = when (call.method) {
                         "scan", "scanSimilar" -> scans.enqueue(call.method, call.arguments as Map<*, *>)
+                        "discardScanUpload" -> { scans.discardUpload(call.argument<String>("id")!!); null }
                         "scanStatus" -> scans.status(call.argument<String>("id")!!)
                         "scanHistory" -> scans.history()
                         "samplePreview" -> media.similarEngine.preview(parseCandidate(call.argument<Map<*, *>>("member")!!), call.argument<Number>("timeMillis")!!.toLong())
@@ -106,6 +108,7 @@ class DuplicateHandler(
     private fun replyError(result: MethodChannel.Result, code: String, message: String) = mainHandler.post { result.error(code, message, null) }
 
     fun dispose() {
+        scope.coroutineContext.job.invokeOnCompletion { CoroutineScope(Dispatchers.IO).launch { scans.discardUpload() } }
         scope.cancel()
     }
 

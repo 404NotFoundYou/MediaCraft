@@ -6,8 +6,11 @@ import 'dart:io';
 
 import 'package:aves/model/db/db_sqflite.dart';
 import 'package:aves/model/db/db_sqflite_schema.dart';
+import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/model/duplicates/similar_fingerprint.dart';
+import 'package:aves/model/entry/entry.dart';
 import 'package:aves/services/common/services.dart';
+import 'package:aves/services/duplicate_service.dart';
 import 'package:aves/utils/android_file_utils.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -84,6 +87,54 @@ Future<Map> waitJob(String id) async {
   throw StateError('scan timed out');
 }
 
+Future<void> largeScanProbe() async {
+  // Distinct sizes avoid file I/O and isolate candidate submission from media decoding.
+  final entries = List.generate(
+    50000,
+    (i) => AvesEntry.fromMap({
+      'id': 100000 + i,
+      'uri': 'content://smoke/large/$i',
+      'path': '/DCIM/Camera/image$i.jpg',
+      'sourceMimeType': 'image/jpeg',
+      'sizeBytes': i + 1,
+      'origin': 1,
+    }),
+  );
+  Future<void> scan() async {
+    final event = await duplicateService.scan(entries, onlyNew: true).last as DuplicateScanCompleted;
+    check(!event.result.cancelled && event.result.groups.isEmpty && event.result.issues.isEmpty, 'large scan lost its result');
+  }
+
+  try {
+    await scan();
+    final history = await duplicateService.history();
+    check(history.first['parts'] == 196, 'large scan did not use bounded input batches');
+    final data = Directory(await getDatabasesPath()).parent;
+    final db = await openDatabase('${data.path}/no_backup/duplicate-scans/cache.db', singleInstance: false);
+    try {
+      final count = Sqflite.firstIntValue(await db.rawQuery("SELECT COUNT(*) FROM seen WHERE mode='scan' AND id>=100000"));
+      check(count == entries.length, 'large scan lost candidates: $count');
+      // Reject an attempted rewrite of an unchanged row, even if the final values would look correct.
+      await db.execute("CREATE TRIGGER qa_seen BEFORE INSERT ON seen WHEN EXISTS(SELECT 1 FROM seen WHERE mode=NEW.mode AND id=NEW.id AND uri=NEW.uri) BEGIN SELECT RAISE(ABORT,'redundant seen write'); END");
+      try {
+        await scan();
+        entries.last.uri = 'content://smoke/reused';
+        await scan();
+        check((await db.rawQuery('SELECT uri FROM seen WHERE mode=? AND id=?', ['scan', entries.last.id])).single['uri'] == entries.last.uri, 'changed URI not recorded');
+      } finally {
+        await db.execute('DROP TRIGGER qa_seen');
+      }
+    } finally {
+      await db.close();
+    }
+    debugPrint('SCAN_QA PASS 50000 candidates in 196 parts, zero unchanged seen writes, changed URI saved');
+  } finally {
+    for (final entry in entries) {
+      entry.dispose();
+    }
+  }
+}
+
 Future<void> probe() async {
   final dir = await Directory.systemTemp.createTemp('duplicate-qa-');
   final fixture = Directory('/storage/emulated/0/Android/data/com.mediacraft.app.libre.debug/files');
@@ -103,6 +154,7 @@ Future<void> probe() async {
       return;
     }
     await databaseProbe(dir);
+    await largeScanProbe();
     final moving = File('${fixture.path}/moving.mp4');
     final audio = File('${fixture.path}/audio-only.mp4');
     Map<String, Object?> member(int id, File file) => {

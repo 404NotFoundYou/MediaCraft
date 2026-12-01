@@ -404,7 +404,7 @@ class MediaStoreSource extends CollectionSource {
       }
       debugPrint('$runtimeType load ${stopwatch.elapsed} analyze');
       Set<AvesEntry>? analysisEntries;
-      final analysisIds = analysisController?.entryIds;
+      final analysisIds = analysisController?.entryIds?.toSet();
       if (analysisIds != null) {
         analysisEntries = allEntries.where((entry) => analysisIds.contains(entry.id)).toSet();
       }

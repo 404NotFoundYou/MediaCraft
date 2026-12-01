@@ -5,23 +5,17 @@ import 'package:aves/model/source/filter_summary.dart';
 
 mixin PlaceMixin on SourceBase {
   // by place
-  final Map<String, FilterSummary> _filterSummary = {};
+  Map<String, FilterSummary>? _filterSummary;
 
   void invalidatePlaceFilterSummary({
     Set<AvesEntry>? entries,
     Set<String>? places,
     bool notify = true,
   }) {
-    if (_filterSummary.isEmpty) return;
-
-    if (entries == null && places == null) {
-      _filterSummary.clear();
-    } else {
-      places ??= {};
-      if (entries != null) {
-        places.addAll(entries.map((entry) => entry.addressDetails?.place).nonNulls);
-      }
-      places.forEach(_filterSummary.remove);
+    if (_filterSummary == null) return;
+    _filterSummary = null;
+    if (entries != null) {
+      places = {...?places, ...entries.map((entry) => entry.addressDetails?.place).nonNulls};
     }
     if (notify) {
       eventBus.fire(PlaceSummaryInvalidatedEvent(places));
@@ -29,7 +23,24 @@ mixin PlaceMixin on SourceBase {
   }
 
   FilterSummary _getSummary(LocationFilter filter) {
-    return _filterSummary.putIfAbsent(filter.place, () => computeFilterSummary(filter));
+    // Empty-place filters use GPS, and reversed filters can match entries in other places.
+    if (filter.place.isEmpty || filter.reversed) return computeFilterSummary(filter);
+    final summaries = _filterSummary ??= _computePlaceSummaries();
+    return summaries[filter.place] ?? FilterSummary.empty;
+  }
+
+  Map<String, FilterSummary> _computePlaceSummaries() {
+    final counts = <String, int>{};
+    final sizes = <String, int>{};
+    final recent = <String, AvesEntry>{};
+    for (final entry in sortedEntriesByDate) {
+      final place = entry.addressDetails?.place;
+      if (place == null || place.isEmpty) continue;
+      counts[place] = (counts[place] ?? 0) + 1;
+      sizes[place] = (sizes[place] ?? 0) + (entry.sizeBytes ?? 0);
+      recent.putIfAbsent(place, () => entry);
+    }
+    return {for (final place in counts.keys) place: FilterSummary(entryCount: counts[place]!, size: sizes[place]!, recentEntry: recent[place])};
   }
 
   int placeEntryCount(LocationFilter filter) => _getSummary(filter).entryCount;

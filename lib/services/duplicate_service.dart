@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/model/entry/entry.dart';
@@ -23,26 +24,40 @@ class DuplicateService {
     _starting = starting;
     // Cancellation can arrive before the worker ID is returned.
     starting.future.ignore();
+    String? uploadId;
     try {
-      final candidates = <DuplicateMember>[];
-      final issues = <Map<String, Object?>>[];
-      for (final entry in entries) {
-        if (entry.sizeBytes == null || entry.sizeBytes! < 0) {
-          issues.add({'entryId': entry.id, 'uri': entry.uri, 'code': 'invalid-size', 'message': '媒体大小未知'});
-        } else {
-          candidates.add(DuplicateMember.fromEntry(entry));
+      // Freeze mutable entries and the visible selection before yielding between batches.
+      final snapshot = entries.map(DuplicateMember.fromEntry).toList(growable: false);
+      const batchSize = 256;
+      var offset = 0;
+      do {
+        final end = math.min(offset + batchSize, snapshot.length);
+        final members = <Map<String, Object?>>[];
+        final issues = <Map<String, Object?>>[];
+        for (; offset < end; offset++) {
+          final member = snapshot[offset];
+          if (member.sizeBytes < 0) {
+            issues.add({'entryId': member.entryId, 'uri': member.uri, 'code': 'invalid-size', 'message': '媒体大小未知'});
+          } else {
+            members.add(member.toMap());
+          }
         }
-      }
-      final id = await _channel.invokeMethod<String>(similar ? 'scanSimilar' : 'scan', {
-        'members': candidates.map((member) => member.toMap()).toList(),
-        'issues': issues,
-        'onlyNew': onlyNew,
-      });
-      if (id == null) throw StateError('扫描任务未创建');
+        final id = await _channel.invokeMethod<String>(similar ? 'scanSimilar' : 'scan', {
+          'members': members,
+          'issues': issues,
+          'onlyNew': onlyNew,
+          'more': end < snapshot.length,
+          'uploadId': ?uploadId,
+        });
+        if (id == null || (uploadId != null && id != uploadId)) throw StateError('扫描任务未创建');
+        uploadId = id;
+      } while (offset < snapshot.length);
+      final id = uploadId;
       _jobId = id;
       starting.complete(id);
     } catch (error, stack) {
       starting.completeError(error, stack);
+      if (uploadId != null) await _channel.invokeMethod('discardScanUpload', {'id': uploadId});
       rethrow;
     } finally {
       _starting = null;

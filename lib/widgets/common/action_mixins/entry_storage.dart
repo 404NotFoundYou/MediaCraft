@@ -339,8 +339,7 @@ mixin EntryStorageMixin on FeedbackMixin, PermissionAwareMixin, SizeAwareMixin, 
 
           // move
           final movedOps = successOps.where((op) => !op.skipped && !op.deleted).toSet();
-          final movedEntries = movedOps.map((op) => op.uri).map((uri) => entries.firstWhereOrNull((entry) => entry.uri == uri)).nonNulls.toSet();
-          await source.updateAfterMove(
+          final movedEntries = await source.updateAfterMove(
             todoEntries: entries,
             moveType: moveType,
             destinationAlbums: destinationAlbums,

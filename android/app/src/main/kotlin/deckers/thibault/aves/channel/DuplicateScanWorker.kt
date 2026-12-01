@@ -26,7 +26,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.UUID
 
@@ -47,20 +50,51 @@ internal class DuplicateScanFiles(private val context: Context) {
     private val manager = WorkManager.getInstance(context)
     fun folder(id: String) = File(root, UUID.fromString(id).toString())
 
+    private val staged = File(context.noBackupFilesDir, "duplicate-scan-upload")
+    private var uploadId: String? = null
+    private var partCount = 0
+
     fun enqueue(mode: String, request: Map<*, *>): String = synchronized(lock) {
-        check(manager.getWorkInfosForUniqueWork(WORK).get().none { !it.state.isFinished }) { "扫描正在进行" }
-        val work = OneTimeWorkRequestBuilder<DuplicateScanWorker>().build()
-        val id = work.id.toString()
-        val dir = folder(id)
-        check(dir.mkdir())
+        val previous = request["uploadId"] as? String
+        if (previous == null) {
+            check(activeUpload == null && manager.getWorkInfosForUniqueWork(WORK).get().none { !it.state.isFinished }) { "扫描正在进行" }
+            uploadId = UUID.randomUUID().toString()
+            activeUpload = uploadId
+            partCount = 0
+        } else check(previous == uploadId && previous == activeUpload) { "扫描批次已失效" }
+        val id = checkNotNull(uploadId)
         try {
-            File(dir, "request").writeMap(request)
-            File(dir, "info").writeMap(mapOf("id" to id, "mode" to mode, "created" to System.currentTimeMillis(), "version" to ALGORITHM_VERSION))
-            manager.enqueueUniqueWork(WORK, ExistingWorkPolicy.KEEP, work).result.get()
-        } catch (e: Exception) { dir.deleteRecursively(); throw e }
-        // Only the five most recent reports belong to the history screen.
+            val more = request["more"] == true
+            // A new upload truncates any incomplete file left by a killed process.
+            FileOutputStream(staged, partCount > 0).use { file ->
+                val bytes = encode(mapOf("members" to request["members"], "issues" to request["issues"]))
+                DataOutputStream(file).apply { writeInt(bytes.size); write(bytes) }
+                if (!more) file.fd.sync()
+            }
+            partCount++
+            if (more) return@synchronized id
+            val work = OneTimeWorkRequestBuilder<DuplicateScanWorker>().setId(UUID.fromString(id)).build()
+            val dir = folder(id)
+            check(dir.mkdir())
+            try {
+                check(staged.renameTo(File(dir, "request"))) { "无法保存扫描范围" }
+                File(dir, "info").writeMap(mapOf("id" to id, "mode" to mode, "created" to System.currentTimeMillis(), "version" to ALGORITHM_VERSION,
+                    "parts" to partCount, "onlyNew" to (request["onlyNew"] == true)))
+                manager.enqueueUniqueWork(WORK, ExistingWorkPolicy.KEEP, work).result.get()
+            } catch (e: Exception) { dir.deleteRecursively(); throw e }
+        } catch (e: Exception) { discardUpload(id); throw e }
+        activeUpload = null
+        uploadId = null
         history().drop(5).forEach { folder(it["id"] as String).deleteRecursively() }
         id
+    }
+
+    fun discardUpload(id: String? = null) = synchronized(lock) {
+        if (uploadId != null && (id == null || id == uploadId) && activeUpload == uploadId) {
+            activeUpload = null
+            uploadId = null
+            if (staged.exists()) check(staged.delete()) { "无法清理未提交的扫描范围" }
+        }
     }
 
     fun history() = root.listFiles().orEmpty().filter { it.isDirectory && File(it, "info").isFile }
@@ -76,7 +110,10 @@ internal class DuplicateScanFiles(private val context: Context) {
         check(work != null && !work.state.isFinished) { work?.outputData?.getString("error") ?: "扫描未能完成，请重新扫描" }
         return work.progress.keyValueMap.takeIf { it.isNotEmpty() } ?: mapOf("stage" to "queued", "processed" to 0, "total" to 0)
     }
-    companion object { private val lock = Any() }
+    companion object {
+        private val lock = Any()
+        private var activeUpload: String? = null
+    }
 }
 
 class DuplicateScanWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
@@ -88,14 +125,40 @@ class DuplicateScanWorker(context: Context, params: WorkerParameters) : Coroutin
             setForeground(getForegroundInfo())
             val info = File(dir, "info").readMap()
             check(info["version"] == ALGORITHM_VERSION) { "算法已更新，请重新扫描" }
-            val request = File(dir, "request").readMap()
+            val request = File(dir, "request")
+            val candidates = mutableListOf<DuplicateCandidate>()
+            val argsIssues = mutableListOf<Any?>()
+            fun readPart(part: Map<*, *>) {
+                (part["members"] as List<*>).mapTo(candidates) { parseCandidate(it as Map<*, *>) }
+                argsIssues.addAll((part["issues"] as? List<*>).orEmpty())
+            }
+            val parts = info["parts"] as? Int
+            val onlyNew = if (parts == null) {
+                // A worker enqueued before upgrading can still resume its original request.
+                val legacy = request.readMap()
+                readPart(legacy)
+                legacy["onlyNew"] == true
+            } else {
+                DataInputStream(request.inputStream().buffered()).use { stream ->
+                    var remaining = request.length()
+                    repeat(parts) {
+                        currentCoroutineContext().ensureActive()
+                        val length = stream.readInt()
+                        remaining -= Int.SIZE_BYTES
+                        check(length > 0 && length <= remaining) { "扫描范围不完整" }
+                        readPart(decode(ByteArray(length).also(stream::readFully)))
+                        remaining -= length
+                    }
+                    check(remaining == 0L) { "扫描批次数量不符" }
+                }
+                info["onlyNew"] == true
+            }
             val mode = info["mode"] as String
             var fullFrames = 0
             var clipFrames = 0
             var checkpointBatches = 0
             var fingerprintBatches = 0
             val media = DuplicateMedia(applicationContext) { clip -> if (clip) clipFrames++ else fullFrames++ }
-            val candidates = (request["members"] as List<*>).map { parseCandidate(it as Map<*, *>) }
             val throttle = DuplicateScanProgressThrottle(450, SystemClock::elapsedRealtime)
             var stageStarted = SystemClock.elapsedRealtime()
             var lastStage = "queued"
@@ -131,7 +194,6 @@ class DuplicateScanWorker(context: Context, params: WorkerParameters) : Coroutin
                 fun saveDigest(c: DuplicateCandidate, hash: String) {
                     if ((c.dateModifiedMillis ?: 0) > 0) digestWrites.add(c to hash)
                 }
-                val argsIssues = (request["issues"] as? List<*>).orEmpty()
                 val result = if (mode == "scan") {
                     media.engine.scan(candidates, ::digest, ::saveDigest, ::progress).toMap(false)
                 } else {
@@ -198,7 +260,7 @@ class DuplicateScanWorker(context: Context, params: WorkerParameters) : Coroutin
                 val successful = candidates.filter { it.entryId !in invalid }
                 db.beginTransaction()
                 try {
-                    if (request["onlyNew"] == true) {
+                    val toRecord = if (onlyNew) {
                         val fresh = mutableSetOf<Long>()
                         for (batch in successful.chunked(900)) {
                             val args = arrayOf(mode, *batch.map { it.entryId.toString() }.toTypedArray())
@@ -208,8 +270,9 @@ class DuplicateScanWorker(context: Context, params: WorkerParameters) : Coroutin
                             for (item in batch) if (known[item.entryId] != item.uri) fresh.add(item.entryId)
                         }
                         result["groups"] = (result["groups"] as List<*>).filter { group -> ((group as Map<*, *>)["members"] as List<*>).any { ((it as Map<*, *>)["entryId"] as Number).toLong() in fresh } }
-                    }
-                    successful.forEach { db.execSQL("INSERT OR REPLACE INTO seen VALUES(?,?,?)", arrayOf<Any>(mode, it.entryId, it.uri)) }
+                        successful.filter { it.entryId in fresh }
+                    } else successful
+                    toRecord.forEach { db.execSQL("INSERT OR REPLACE INTO seen VALUES(?,?,?)", arrayOf<Any>(mode, it.entryId, it.uri)) }
                     currentCoroutineContext().ensureActive()
                     pending.writeMap(result)
                     db.execSQL("INSERT OR REPLACE INTO lastReport VALUES(1,?)", arrayOf(id.toString()))

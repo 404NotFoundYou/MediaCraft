@@ -540,7 +540,7 @@ class _CollectionScrollViewState extends State<_CollectionScrollView> with Widge
                       controller: scrollController,
                       dragOffsetSnapper: (scrollOffset, offsetIncrement) {
                         if (offsetIncrement > offsetIncrementSnapThreshold && scrollOffset < scrollController.position.maxScrollExtent) {
-                          final section = sectionLayouts.firstWhereOrNull((section) => section.hasChildAtOffset(scrollOffset));
+                          final section = sectionLayouts.atScrollOffset(scrollOffset);
                           if (section != null) {
                             if (section.maxOffset - section.minOffset < scrollController.position.viewportDimension) {
                               // snap to section header

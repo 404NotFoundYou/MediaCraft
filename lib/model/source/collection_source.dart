@@ -409,32 +409,36 @@ abstract class CollectionSource with SourceBase, AlbumMixin, CountryMixin, Place
     }
   }
 
-  Future<void> updateAfterMove({
+  Future<Set<AvesEntry>> updateAfterMove({
     required Set<AvesEntry> todoEntries,
     required MoveType moveType,
     required Set<String> destinationAlbums,
     required Set<MoveOpEvent> movedOps,
   }) async {
-    if (movedOps.isEmpty) return;
+    if (movedOps.isEmpty) return {};
 
-    final replacedUris = movedOps
-        .map((movedOp) => movedOp.newFields[EntryFields.path] as String?)
-        .map((targetPath) {
-          final existingEntry = allEntries.firstWhereOrNull((entry) => entry.path == targetPath && !entry.trashed);
-          return existingEntry?.uri;
-        })
-        .nonNulls
-        .toSet();
+    final targetPaths = movedOps.map((op) => op.newFields[EntryFields.path] as String?).toSet();
+    final replacedUris = <String>{};
+    for (final entry in _entriesById.values) {
+      if (!entry.trashed && targetPaths.remove(entry.path)) replacedUris.add(entry.uri);
+      if (targetPaths.isEmpty) break;
+    }
     await removeEntries(replacedUris, includeTrash: false);
 
     final fromAlbums = <String?>{};
     final movedEntries = <AvesEntry>{};
+    final sourcesByUri = <String, AvesEntry>{};
+    for (final entry in todoEntries) {
+      sourcesByUri.putIfAbsent(entry.uri, () => entry);
+    }
+    // Notifications and undo refer to the original items, including after copying or changing their URIs.
+    final sourceEntries = movedOps.map((op) => sourcesByUri[op.uri]).nonNulls.toSet();
     final copy = moveType == MoveType.copy;
     if (copy) {
       movedOps.forEach((movedOp) {
         final sourceUri = movedOp.uri;
         final newFields = movedOp.newFields;
-        final sourceEntry = todoEntries.firstWhereOrNull((entry) => entry.uri == sourceUri);
+        final sourceEntry = sourcesByUri[sourceUri];
         if (sourceEntry != null) {
           fromAlbums.add(sourceEntry.directory);
           movedEntries.add(
@@ -462,7 +466,7 @@ abstract class CollectionSource with SourceBase, AlbumMixin, CountryMixin, Place
         final newFields = movedOp.newFields;
         if (newFields.isNotEmpty) {
           final sourceUri = movedOp.uri;
-          final entry = todoEntries.firstWhereOrNull((entry) => entry.uri == sourceUri);
+          final entry = sourcesByUri[sourceUri];
           if (entry != null) {
             if (moveType == MoveType.fromBin) {
               newFields[EntryFields.trashed] = false;
@@ -490,6 +494,7 @@ abstract class CollectionSource with SourceBase, AlbumMixin, CountryMixin, Place
     invalidateAlbumFilterSummary(directories: fromAlbums);
     _invalidate(entries: movedEntries);
     eventBus.fire(EntryMovedEvent(moveType, movedEntries));
+    return sourceEntries;
   }
 
   Future<void> updateAfterRename({

@@ -35,7 +35,7 @@ class DuplicateMember {
   factory fromEntry(AvesEntry entry) => DuplicateMember(
     entryId: entry.id,
     uri: entry.uri,
-    sizeBytes: entry.sizeBytes!,
+    sizeBytes: entry.sizeBytes ?? -1,
     dateModifiedMillis: entry.dateModifiedMillis,
     mimeType: entry.mimeType,
     path: entry.path,

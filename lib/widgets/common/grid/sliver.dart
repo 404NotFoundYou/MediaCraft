@@ -2,7 +2,6 @@ import 'dart:math' as math;
 
 import 'package:aves/widgets/common/grid/sections/list_layout.dart';
 import 'package:aves/widgets/common/grid/sections/section_layout.dart';
-import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
@@ -24,7 +23,7 @@ class const SectionedListSliver<T>({super.key}) extends StatelessWidget {
       delegate: SliverChildBuilderDelegate(
         (context, index) {
           if (index >= childCount) return null;
-          final sectionLayout = sectionLayouts.firstWhereOrNull((section) => section.hasChild(index));
+          final sectionLayout = sectionLayouts.atChildIndex(index);
           return sectionLayout?.builder(context, index) ?? const SizedBox();
         },
         childCount: childCount,
@@ -72,9 +71,9 @@ class _RenderSliverKnownExtentBoxAdaptor({
     return sectionAtIndex(index)?.indexToMainAxisExtent(index) ?? 0;
   };
 
-  SectionLayout? sectionAtIndex(int index) => sectionLayouts.firstWhereOrNull((section) => section.hasChild(index));
+  SectionLayout? sectionAtIndex(int index) => sectionLayouts.atChildIndex(index);
 
-  SectionLayout? sectionAtOffset(double scrollOffset) => sectionLayouts.firstWhereOrNull((section) => section.hasChildAtOffset(scrollOffset)) ?? sectionLayouts.lastOrNull;
+  SectionLayout? sectionAtOffset(double scrollOffset) => sectionLayouts.atScrollOffset(scrollOffset) ?? sectionLayouts.lastOrNull;
 
   double indexToLayoutOffset(int index) {
     return (sectionAtIndex(index) ?? sectionLayouts.lastOrNull)?.indexToLayoutOffset(index) ?? 0;

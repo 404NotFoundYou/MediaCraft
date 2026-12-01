@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:async';
 
 import 'package:aves/model/db/db.dart';
@@ -81,6 +82,18 @@ void main() {
       {volume: 10},
       {volume: 14},
     ]);
+  });
+
+  test('指定分析条目按图库顺序去重，读取 ID 列表次数与图库规模无关', () async {
+    final ids = _CountIds([for (var id = 20000; id > 19000; id--) id, 1, 1, 30000]);
+    db.cachedMedia = {for (var i = 1; i <= 20000; i++) FakeMediaStoreService.newImage('/DCIM', 'a$i', id: i)};
+    final source = _AnalysisSelectionSource();
+    addTearDown(source.dispose);
+    final controller = AnalysisController(entryIds: ids, canStartService: false);
+    addTearDown(controller.dispose);
+    await source.init(scope: CollectionSource.fullScope, analysisController: controller);
+    expect(await source.selected.future, [1, for (var id = 19001; id <= 20000; id++) id]);
+    expect(ids.reads, lessThanOrEqualTo(ids.length + 1));
   });
 
   test('数据库临时写入失败后仍可再次刷新，无需重启图库', () async {
@@ -508,5 +521,31 @@ class _RetryProbeSource extends MediaStoreSource {
     if (fail) throw StateError('temporary failure');
     if (defer) return changedUris;
     return {};
+  }
+}
+
+class _CountIds extends ListBase<int> {
+  final List<int> ids;
+  int reads = 0;
+  new(this.ids);
+  @override
+  int get length => ids.length;
+  @override
+  set length(int n) => throw UnsupportedError('read only');
+  @override
+  int operator [](int i) {
+    reads++;
+    return ids[i];
+  }
+
+  @override
+  void operator []=(int i, int value) => throw UnsupportedError('read only');
+}
+
+class _AnalysisSelectionSource extends MediaStoreSource {
+  final selected = Completer<List<int>>();
+  @override
+  Future<void> analyze(AnalysisController? controller, {Set<AvesEntry>? entries}) async {
+    selected.complete(entries!.map((e) => e.id).toList());
   }
 }

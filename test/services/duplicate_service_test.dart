@@ -41,6 +41,58 @@ void main() {
     expect(event.result.issues.single.entryId, entry.id);
   });
 
+  test('large scans bound each wire message, preserve the starting snapshot and publish only the final batch', () async {
+    final entries = List.generate(50000, (i) => FakeMediaStoreService.newImage('/DCIM/Camera', 'image$i', id: i + 1));
+    final originalUri = entries.last.uri;
+    var received = 0, chunks = 0, largest = 0;
+    messenger.setMockMessageHandler(channel.name, (message) async {
+      final call = channel.codec.decodeMethodCall(message);
+      if (call.method == 'scanStatus') {
+        expect(received, entries.length);
+        return channel.codec.encodeSuccessEnvelope({'groups': [], 'issues': []});
+      }
+      expect(call.method, 'scan');
+      final args = call.arguments as Map;
+      final members = args['members'] as List;
+      expect(args['uploadId'], chunks == 0 ? null : 'job');
+      expect(members.length, lessThanOrEqualTo(256));
+      if (chunks++ == 0) entries.last.uri = 'changed-during-upload';
+      if (message!.lengthInBytes > largest) largest = message.lengthInBytes;
+      received += members.length;
+      expect(args['more'], received < entries.length);
+      if (received == entries.length) expect(members.last['uri'], originalUri);
+      return channel.codec.encodeSuccessEnvelope('job');
+    });
+    await DuplicateService().scan(entries).single;
+    expect(chunks, 196);
+    expect(largest, lessThan(100 * 1024));
+    for (final entry in entries) {
+      entry.dispose();
+    }
+  });
+
+  test('a failed continuation discards its private staging job and allows a new scan', () async {
+    final entries = List.generate(257, (i) => FakeMediaStoreService.newImage('/DCIM', 'a$i'));
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'discardScanUpload') {
+        expect(call.arguments['id'], 'staged');
+        return null;
+      }
+      if (call.method == 'scanStatus') return {'groups': [], 'issues': []};
+      if (call.arguments['uploadId'] != null) throw PlatformException(code: 'disk-full');
+      return 'staged';
+    });
+    final service = DuplicateService();
+    await expectLater(service.scan(entries), emitsError(isA<PlatformException>()));
+    await service.scan([]).single;
+    expect(calls, ['scan', 'scan', 'discardScanUpload', 'scan', 'scanStatus']);
+    for (final entry in entries) {
+      entry.dispose();
+    }
+  });
+
   test('empty verification is rejected without calling the platform', () async {
     var platformCalls = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
