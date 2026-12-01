@@ -1,5 +1,5 @@
-In v0.6.13:
-- Scan similar videos with fewer frame reads and reuse cached fingerprints across scans.
-- Open scan history without loading fingerprints for the entire library.
-- Speed up incremental scans and short system search queries.
+In v0.6.14:
+- Speed up batch copies, moves, and analysis of selected items in large libraries.
+- Load place summaries together and find date groups faster while scrolling.
+- Submit duplicate scans in batches and skip redundant writes during incremental scans.
 Full changelog available on GitHub

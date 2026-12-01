@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## <a id="unreleased"></a>[Unreleased]
 
+## <a id="v0.6.14"></a>[v0.6.14] - 2026-12-01
+
+### Performance
+
+- 在大图库中批量复制或移动照片时，一次查找目标路径和源文件。按选定条目分析媒体时，也减少了重复查找。
+- 地点页一次汇总每个地点的照片数量、占用空间和封面。按日期分组浏览时，滚动和点选可直接定位对应分组。
+- 重复和相似媒体扫描分批提交候选文件。只看新增分组时，跳过未变化的历史记录写入。
+
 ## <a id="v0.6.13"></a>[v0.6.13] - 2026-11-25
 
 ### Performance
