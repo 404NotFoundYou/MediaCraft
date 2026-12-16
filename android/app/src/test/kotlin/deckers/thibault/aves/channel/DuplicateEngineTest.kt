@@ -54,6 +54,48 @@ class DuplicateEngineTest {
     }
 
     @Test
+    fun missingCachedAlbumReportsEachFailureOnceWithoutPairwiseRetries() = runBlocking {
+        val album = (1L..100L).map { candidate(it, 3) }
+        var opens = 0
+        val engine = DuplicateEngine(DuplicateInputSource {
+            opens++
+            throw FileNotFoundException("album moved")
+        })
+
+        val result = engine.scan(album, cachedDigest = { "same" }) { _, _, _ -> }
+
+        assertTrue(result.groups.isEmpty())
+        assertEquals(album.size, opens, "A stale album must not inflate the report or exhaust the heap")
+        assertEquals(album, result.issues.map { it.candidate })
+    }
+
+    @Test
+    fun failedRepresentativeCannotHideReadableDuplicatesOrBlameTheOtherFile() = runBlocking {
+        val items = (1L..5L).map { candidate(it, 3) }
+        var firstOpens = 0
+        val engine = DuplicateEngine(DuplicateInputSource { item ->
+            if (item == items[3]) throw FileNotFoundException("missing")
+            val bytes = ByteArrayInputStream(byteArrayOf(1, 2, 3))
+            if (item == items.first() && ++firstOpens == 2) object : FilterInputStream(bytes) {
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int = throw SecurityException("access revoked")
+            } else bytes
+        })
+
+        val result = engine.scan(items, cachedDigest = { "same" }) { _, _, _ -> }
+
+        assertEquals(listOf(items[0], items[3]), result.issues.map { it.candidate })
+        assertEquals(listOf(items[1], items[2], items[4]), result.groups.single().members)
+    }
+
+    @Test
+    fun cachedComparisonCancellationIsNotReportedAsAnUnreadableFile() {
+        val engine = DuplicateEngine(DuplicateInputSource { throw CancellationException("cancelled") })
+        assertThrows(CancellationException::class.java) {
+            runBlocking { engine.scan(listOf(candidate(1, 3), candidate(2, 3)), cachedDigest = { "same" }) { _, _, _ -> } }
+        }
+    }
+
+    @Test
     fun cancellationIsPropagated() {
         val first = candidate(1, 3)
         val second = candidate(2, 3)

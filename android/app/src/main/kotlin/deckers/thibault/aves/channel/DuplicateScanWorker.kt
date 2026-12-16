@@ -20,6 +20,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import deckers.thibault.aves.R
+import deckers.thibault.aves.utils.MemoryUtils
 import io.flutter.plugin.common.StandardMessageCodec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +31,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.util.UUID
 
@@ -38,12 +40,23 @@ private fun encode(value: Any): ByteArray = StandardMessageCodec.INSTANCE.encode
     ByteArray(buffer.position()).also { buffer.flip(); buffer.get(it) }
 }
 private fun decode(bytes: ByteArray) = StandardMessageCodec.INSTANCE.decodeMessage(ByteBuffer.wrap(bytes)) as Map<*, *>
+
+// Leave room for decoded maps and the growing buffers used to encode the platform reply.
+private fun reportBudget() = MemoryUtils.getAvailableHeapSize() / 8
 private fun File.readMap() = decode(AtomicFile(this).readFully())
-private fun File.writeMap(value: Map<*, *>) {
+private inline fun File.writeAtomically(write: (OutputStream) -> Unit) {
     val file = AtomicFile(this)
     val stream = file.startWrite()
-    try { stream.write(encode(value)); file.finishWrite(stream) } catch (e: Throwable) { file.failWrite(stream); throw e }
+    try {
+        write(stream)
+        file.finishWrite(stream)
+    } catch (e: Throwable) {
+        file.failWrite(stream)
+        throw e
+    }
 }
+
+private fun File.writeMap(value: Map<*, *>) = writeAtomically { ScanReportCodec.writeTo(it, value, reportBudget()) }
 
 internal class DuplicateScanFiles(private val context: Context) {
     val root = File(context.noBackupFilesDir, "duplicate-scans").apply { mkdirs() }
@@ -102,11 +115,12 @@ internal class DuplicateScanFiles(private val context: Context) {
 
     fun cancel(id: String) { manager.cancelWorkById(UUID.fromString(id)).result.get() }
 
-    fun status(id: String): Map<*, *> {
+    fun status(id: String, offset: Long): Map<*, *> {
         val dir = folder(id)
         val work = manager.getWorkInfoById(UUID.fromString(id)).get()
         if (work?.state == WorkInfo.State.CANCELLED) return mapOf("groups" to emptyList<Any>(), "issues" to emptyList<Any>(), "cancelled" to true)
-        if (File(dir, "result").isFile) return File(dir, "result").readMap().minus("fingerprints")
+        val report = File(dir, "result")
+        if (report.isFile) return ScanReportCodec.readPage(report, offset, reportBudget())
         check(work != null && !work.state.isFinished) { work?.outputData?.getString("error") ?: "扫描未能完成，请重新扫描" }
         return work.progress.keyValueMap.takeIf { it.isNotEmpty() } ?: mapOf("stage" to "queued", "processed" to 0, "total" to 0)
     }
@@ -127,10 +141,10 @@ class DuplicateScanWorker(context: Context, params: WorkerParameters) : Coroutin
             check(info["version"] == ALGORITHM_VERSION) { "算法已更新，请重新扫描" }
             val request = File(dir, "request")
             val candidates = mutableListOf<DuplicateCandidate>()
-            val argsIssues = mutableListOf<Any?>()
+            val argsIssues = mutableListOf<Map<*, *>>()
             fun readPart(part: Map<*, *>) {
                 (part["members"] as List<*>).mapTo(candidates) { parseCandidate(it as Map<*, *>) }
-                argsIssues.addAll((part["issues"] as? List<*>).orEmpty())
+                (part["issues"] as? List<*>).orEmpty().mapTo(argsIssues) { it as Map<*, *> }
             }
             val parts = info["parts"] as? Int
             val onlyNew = if (parts == null) {
@@ -194,8 +208,11 @@ class DuplicateScanWorker(context: Context, params: WorkerParameters) : Coroutin
                 fun saveDigest(c: DuplicateCandidate, hash: String) {
                     if ((c.dateModifiedMillis ?: 0) > 0) digestWrites.add(c to hash)
                 }
-                val result = if (mode == "scan") {
-                    media.engine.scan(candidates, ::digest, ::saveDigest, ::progress).toMap(false)
+                val issues = mutableListOf<DuplicateIssue>()
+                val reportGroups = if (mode == "scan") {
+                    val exact = media.engine.scan(candidates, ::digest, ::saveDigest, ::progress)
+                    issues.addAll(exact.issues)
+                    exact.groups.asSequence().mapIndexed { index, group -> group.reportGroup(index) }
                 } else {
                     SQLiteDatabase.openOrCreateDatabase(File(dir, "checkpoint.db"), null).use { checkpoint ->
                         checkpoint.execSQL("CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, failed INTEGER, data BLOB)")
@@ -237,31 +254,30 @@ class DuplicateScanWorker(context: Context, params: WorkerParameters) : Coroutin
                         val bySize = candidates.groupBy { it.sizeBytes }.filterValues { it.size > 1 }
                         val checked = mutableSetOf<Long>()
                         val excluded = mutableSetOf<Long>()
-                        val issues = visual.issues.toMutableList()
+                        val visualIssues = visual.issues.toMutableList()
                         // Only sizes participating in a visual match can affect a displayed group.
                         while (groups.isNotEmpty()) {
                             val pool = groups.flatMap { it.members }.map { it.sizeBytes }.filter { it in bySize && checked.add(it) }.flatMap { bySize.getValue(it) }
                             if (pool.isEmpty()) break
                             val exact = media.engine.scan(pool, ::digest, ::saveDigest) { n, t, _ -> progress(n, t, "similar-exact") }
-                            issues += exact.issues
+                            visualIssues += exact.issues
                             if (exact.groups.isEmpty()) break
                             exact.groups.flatMap { it.members }.mapTo(excluded) { it.entryId }
                             groups = media.similarEngine.group(visual.fingerprints.filterNot { it.candidate.entryId in excluded }, ::progress)
                         }
-                        visual.copy(groups = groups, issues = issues.distinct()).toMap(false).toMutableMap().apply {
-                            if (failed.isNotEmpty()) put("issues", (get("issues") as List<*>) + failed.values)
-                        }
+                        issues.addAll(visualIssues.distinct())
+                        argsIssues.addAll(failed.values)
+                        groups.asSequence().mapIndexed { index, group -> group.reportGroup(index) }
                     }
-                }.toMutableMap()
+                }
                 digestWrites.flush()
-                val issues = argsIssues + (result["issues"] as List<*>)
-                result["issues"] = issues
-                val invalid = issues.mapNotNull { ((it as Map<*, *>)["entryId"] as? Number)?.toLong() }.toSet()
-                val successful = candidates.filter { it.entryId !in invalid }
+                val invalid = issues.mapTo(mutableSetOf()) { it.candidate.entryId }
+                argsIssues.mapNotNullTo(invalid) { (it["entryId"] as? Number)?.toLong() }
+                val successful = candidates.asSequence().filter { it.entryId !in invalid }
                 db.beginTransaction()
                 try {
-                    val toRecord = if (onlyNew) {
-                        val fresh = mutableSetOf<Long>()
+                    val fresh = mutableSetOf<Long>()
+                    if (onlyNew) {
                         for (batch in successful.chunked(900)) {
                             val args = arrayOf(mode, *batch.map { it.entryId.toString() }.toTypedArray())
                             val known = db.rawQuery("SELECT id,uri FROM seen WHERE mode=? AND id IN (${placeholders(batch.size)})", args).use { rows ->
@@ -269,12 +285,16 @@ class DuplicateScanWorker(context: Context, params: WorkerParameters) : Coroutin
                             }
                             for (item in batch) if (known[item.entryId] != item.uri) fresh.add(item.entryId)
                         }
-                        result["groups"] = (result["groups"] as List<*>).filter { group -> ((group as Map<*, *>)["members"] as List<*>).any { ((it as Map<*, *>)["entryId"] as Number).toLong() in fresh } }
-                        successful.filter { it.entryId in fresh }
-                    } else successful
-                    toRecord.forEach { db.execSQL("INSERT OR REPLACE INTO seen VALUES(?,?,?)", arrayOf<Any>(mode, it.entryId, it.uri)) }
-                    currentCoroutineContext().ensureActive()
-                    pending.writeMap(result)
+                    }
+                    for (item in successful) {
+                        if (!onlyNew || item.entryId in fresh) db.execSQL("INSERT OR REPLACE INTO seen VALUES(?,?,?)", arrayOf<Any>(mode, item.entryId, item.uri))
+                    }
+                    val context = currentCoroutineContext()
+                    val groups = reportGroups.filter { group -> !onlyNew || group.members.any { it.entryId in fresh } }
+                    val rows = argsIssues.asSequence() + issues.asSequence().map { it.toMap() }
+                    pending.writeAtomically { output ->
+                        ScanReportCodec.writePages(output, groups, rows, reportBudget()) { context.ensureActive() }
+                    }
                     db.execSQL("INSERT OR REPLACE INTO lastReport VALUES(1,?)", arrayOf(id.toString()))
                     db.setTransactionSuccessful()
                 } finally { db.endTransaction() }

@@ -10,14 +10,12 @@ import 'package:aves/model/source/analysis_controller.dart';
 import 'package:aves/model/source/location/country.dart';
 import 'package:aves/model/source/location/place.dart';
 import 'package:aves/model/source/location/state.dart';
-import 'package:aves/services/common/service_policy.dart';
 import 'package:aves/services/common/services.dart';
 import 'package:aves_model/aves_model.dart';
 import 'package:collection/collection.dart';
 
 mixin LocationMixin on CountryMixin, StateMixin, PlaceMixin {
   static const commitCountThreshold = 500;
-  static const _stopCheckCountThreshold = 50;
 
   List<String>? _sortedCountries;
   List<String>? _sortedStates;
@@ -49,6 +47,7 @@ mixin LocationMixin on CountryMixin, StateMixin, PlaceMixin {
   Future<bool> locateEntries(AnalysisController controller, Set<AvesEntry> candidateEntries) async {
     var processed = await _locateCountries(controller, candidateEntries);
     processed |= await _locatePlaces(controller, candidateEntries);
+    if (controller.isStopping) return processed;
 
     final unlocatedIds = candidateEntries.where((entry) => !entry.hasGps).map((entry) => entry.id).toSet();
     if (unlocatedIds.isNotEmpty) {
@@ -82,33 +81,25 @@ mixin LocationMixin on CountryMixin, StateMixin, PlaceMixin {
       onAddressMetadataChanged();
     }
 
-    final countryCodeMap = await countryTopology.countryCodeMap(candidateEntries.map((entry) => entry.latLng!).toSet());
     final newAddresses = <AddressDetails>{};
-
-    var stopCheckCount = 0;
-    await Future.wait(
-      candidateEntries.map((entry) async {
-        await scanServicePolicy.call(() async {
-          if (++stopCheckCount >= _stopCheckCountThreshold) {
-            stopCheckCount = 0;
-            if (controller.isStopping) return;
+    for (final batch in candidateEntries.slices(commitCountThreshold)) {
+      if (controller.isStopping) break;
+      final countryCodeMap = await countryTopology.countryCodeMap(batch.map((entry) => entry.latLng!).toSet());
+      await controller.processEntries(batch, (entry) async {
+        final position = entry.latLng;
+        final countryCode = countryCodeMap.entries.firstWhereOrNull((kv) => kv.value.contains(position))?.key;
+        entry.setCountry(countryCode);
+        if (entry.hasAddress) {
+          newAddresses.add(entry.addressDetails!);
+          if (newAddresses.length >= commitCountThreshold) {
+            final todo = Set.of(newAddresses);
+            newAddresses.clear();
+            await commitPendingData(todo);
           }
-
-          final position = entry.latLng;
-          final countryCode = countryCodeMap.entries.firstWhereOrNull((kv) => kv.value.contains(position))?.key;
-          entry.setCountry(countryCode);
-          if (entry.hasAddress) {
-            newAddresses.add(entry.addressDetails!);
-            if (newAddresses.length >= commitCountThreshold) {
-              final todo = Set.of(newAddresses);
-              newAddresses.clear();
-              await commitPendingData(todo);
-            }
-          }
-          setProgress(done: ++progressDone, total: progressTotal);
-        });
-      }),
-    );
+        }
+        setProgress(done: ++progressDone, total: progressTotal);
+      });
+    }
 
     await commitPendingData(newAddresses);
     return true;
@@ -164,36 +155,26 @@ mixin LocationMixin on CountryMixin, StateMixin, PlaceMixin {
 
     final newAddresses = <AddressDetails>{};
 
-    var stopCheckCount = 0;
-    await Future.wait(
-      candidateEntries.map((entry) async {
-        await scanServicePolicy.call(() async {
-          if (++stopCheckCount >= _stopCheckCountThreshold) {
-            stopCheckCount = 0;
-            if (controller.isStopping) return;
-          }
-
-          final latLng = approximateLatLng(entry);
-          if (knownLocations.containsKey(latLng)) {
-            entry.addressDetails = knownLocations[latLng]?.copyWith(id: entry.id);
-          } else {
-            await entry.locatePlace(background: true, force: force, geocoderLocale: settings.avesLocale);
-            // it is intended to insert `null` if the geocoder failed,
-            // so that we skip geocoding of following entries with the same coordinates
-            knownLocations[latLng] = entry.addressDetails;
-          }
-          if (entry.hasFineAddress) {
-            newAddresses.add(entry.addressDetails!);
-            if (newAddresses.length >= commitCountThreshold) {
-              final todo = Set.of(newAddresses);
-              newAddresses.clear();
-              await commitPendingData(todo);
-            }
-          }
-          setProgress(done: ++progressDone, total: progressTotal);
-        });
-      }),
-    );
+    await controller.processEntries(candidateEntries, (entry) async {
+      final latLng = approximateLatLng(entry);
+      if (knownLocations.containsKey(latLng)) {
+        entry.addressDetails = knownLocations[latLng]?.copyWith(id: entry.id);
+      } else {
+        await entry.locatePlace(background: true, force: force, geocoderLocale: settings.avesLocale);
+        // it is intended to insert `null` if the geocoder failed,
+        // so that we skip geocoding of following entries with the same coordinates
+        knownLocations[latLng] = entry.addressDetails;
+      }
+      if (entry.hasFineAddress) {
+        newAddresses.add(entry.addressDetails!);
+        if (newAddresses.length >= commitCountThreshold) {
+          final todo = Set.of(newAddresses);
+          newAddresses.clear();
+          await commitPendingData(todo);
+        }
+      }
+      setProgress(done: ++progressDone, total: progressTotal);
+    });
 
     await commitPendingData(newAddresses);
     return true;

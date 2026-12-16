@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/widgets/duplicates/duplicate_options.dart';
@@ -7,6 +8,7 @@ import 'package:aves/widgets/viewer/controls/cast.dart';
 import 'package:aves_video_mpv/src/controller_video.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+
 import 'dart:ui' as ui;
 
 import '../common.dart';
@@ -36,10 +38,39 @@ void main() {
       issues: [DuplicateIssue(entryId: 9, uri: '=1+1', code: 'denied', message: '授权,"过期"')],
       cancelled: false,
     );
-    expect(jsonDecode(duplicateReport(result, csv: false))['rows'].single['error'], 'denied 授权,"过期"');
-    expect(duplicateReport(result, csv: true), contains('"\'=1+1"'));
-    expect(duplicateReport(result, csv: true), contains('"denied 授权,""过期"""'));
+    expect(jsonDecode(duplicateReportChunks(result, csv: false).join())['rows'].single['error'], 'denied 授权,"过期"');
+    expect(duplicateReportChunks(result, csv: true).join(), contains('"\'=1+1"'));
+    expect(duplicateReportChunks(result, csv: true).join(), contains('"denied 授权,""过期"""'));
   });
+  test('大报告按批写入文件，跨批后 JSON 和 CSV 仍保留全部条目及错误', () async {
+    final temp = await Directory.systemTemp.createTemp('report-test-');
+    addTearDown(() => temp.delete(recursive: true));
+    final members = [for (var id = 1; id <= 2000; id++) DuplicateMember(entryId: id, uri: 'file:///记录/$id.jpg', sizeBytes: 42, dateModifiedMillis: 0)];
+    final result = DuplicateScanResult(
+      groups: [DuplicateGroup(id: 'g', sizeBytes: 42, digest: 'same', members: members)],
+      issues: const [DuplicateIssue(entryId: 2001, uri: 'failed', code: 'denied', message: '权限,"过期"')],
+      cancelled: false,
+    );
+    for (final csv in [false, true]) {
+      final file = File('${temp.path}/report');
+      final chunks = duplicateReportChunks(result, csv: csv);
+      expect(chunks.length, greaterThan(1));
+      expect(chunks.every((chunk) => chunk.length < 34000), isTrue);
+      await writeDuplicateReport(file, result, csv: csv);
+      final text = await file.readAsString();
+      if (csv) {
+        final lines = text.split('\r\n');
+        expect(lines, hasLength(2002));
+        expect(lines[2000], contains('file:///记录/2000.jpg'));
+        expect(lines.last, contains('"denied 权限,""过期"""'));
+      } else {
+        final rows = jsonDecode(text)['rows'] as List;
+        expect(rows.map((row) => row['id']), orderedEquals(List.generate(2001, (i) => i + 1)));
+        expect(rows.last['error'], 'denied 权限,"过期"');
+      }
+    }
+  });
+
   test('旋转和拉直的裁剪框在图像坐标内有有限的平移空间', () {
     const view = Size(240, 180), image = Size(320, 200);
     final crop = Rect.fromCenter(center: view.center(Offset.zero), width: 160, height: 80);

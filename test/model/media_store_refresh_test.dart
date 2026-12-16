@@ -49,11 +49,67 @@ void main() {
     db.insertCalls = 0;
     db.cachedMedia = {};
     db.removedIds.clear();
+    db.duplicates = null;
     fetch.response = null;
     fetch.started = null;
     (mediaFetchService as FakeMediaFetchService).entries = {};
   });
   tearDownAll(tearDownAllServices);
+
+  test('加载旧库时同一媒体只保留最早的有效索引，不影响回收站和无内容 ID 的记录', () async {
+    final entries = {for (final id in [7, 3, 5, 1, 9, 11]) FakeMediaStoreService.newImage('/DCIM', 'a$id', id: id, contentId: 123)};
+    entries.elementAt(3).trashed = true;
+    entries.elementAt(4).contentId = null;
+    entries.last.contentId = null;
+    db.cachedMedia = entries;
+    addTearDown(() => entries.forEach((e) => e.dispose()));
+    final source = MediaStoreSource()..canAnalyze = false;
+    await _initSource(source);
+    expect(source.allEntries.map((e) => e.id).toSet(), {1, 3, 9, 11});
+    expect(db.removedIds, {5, 7}, reason: '不能按共享 URI 移除保留项或回收站记录');
+  });
+
+  test('已预载的多余索引按 ID 清理，保留同 URI 的有效项和无关顶部缓存', () async {
+    final keeper = FakeMediaStoreService.newImage('/DCIM', 'original', id: 2, contentId: 123);
+    final duplicate = FakeMediaStoreService.newImage('/DCIM', 'duplicate', id: 3, contentId: 123);
+    final other = FakeMediaStoreService.newImage('/Other', 'unrelated', id: 4);
+    db.cachedMedia = {keeper, duplicate, other};
+    addTearDown(() => db.cachedMedia.forEach((e) => e.dispose()));
+    settings.topEntryIds = [2, 3, 4];
+    final source = MediaStoreSource()..canAnalyze = false;
+    addTearDown(source.dispose);
+    await source.init(scope: {StoredAlbumFilter('/DCIM', null)}, loadTopEntriesFirst: true);
+    await source.waitUntilReady();
+    expect(source.allEntries.map((e) => e.id).toSet(), {2, 4});
+    expect(db.removedIds, {3});
+  });
+
+  test('新入库的多份重复索引一次移除并释放临时对象，不移除首份或其他媒体', () async {
+    final copies = [for (var i = 1; i <= 3; i++) FakeMediaStoreService.newImage('/DCIM', 'copy$i', contentId: 789)];
+    final other = FakeMediaStoreService.newImage('/DCIM', 'other', contentId: 998);
+    mediaStore.entries = {...copies, other};
+    final rows = <AvesEntry>{};
+    db.duplicates = (entries) => rows..addAll(copies.skip(1).map((entry) => entry.copyWith()));
+    final source = MediaStoreSource();
+    await _initSource(source);
+    expect(source.allEntries, {copies.first, other});
+    expect(db.removedIds, copies.skip(1).map((entry) => entry.id).toSet());
+    expect([...copies.skip(1), ...rows].every((entry) => entry.isDisposed), isTrue);
+    expect(source.allEntries.any((entry) => entry.isDisposed), isFalse);
+  });
+
+  for (final allowed in [true, false]) {
+    test('跨过十万项阈值不能改写用户的错误上报选择 $allowed', () async {
+      settings.isErrorReportingAllowed = allowed;
+      db.cachedMedia = {for (var i = 1; i <= 100001; i++) FakeMediaStoreService.newImage('/DCIM', 'image$i', id: i)};
+      addTearDown(() => db.cachedMedia.forEach((e) => e.dispose()));
+      final source = MediaStoreSource()..canAnalyze = false;
+      await _initSource(source);
+      expect(source.allEntries, hasLength(100001));
+      await settings.reload();
+      expect(settings.isErrorReportingAllowed, allowed);
+    });
+  }
 
   testWidgets('增量查询失败后从原基线补回媒体，再推进基线', (tester) async {
     const volume = 'external_primary';
@@ -376,6 +432,10 @@ class _FaultDb extends FakeAvesDb {
   int insertCalls = 0;
   Set<AvesEntry> cachedMedia = {};
   final removedIds = <int>{};
+  Set<AvesEntry> Function(Set<AvesEntry>)? duplicates;
+
+  @override
+  Future<Set<AvesEntry>> searchLiveDuplicates(int origin, Set<AvesEntry>? entries) async => duplicates?.call(entries!) ?? {};
 
   @override
   Future<Set<AvesEntry>> loadEntries({int? origin, String? directory}) async => {

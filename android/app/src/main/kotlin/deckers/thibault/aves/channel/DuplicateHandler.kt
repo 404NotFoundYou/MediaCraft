@@ -31,7 +31,7 @@ class DuplicateHandler(
                     val value: Any? = when (call.method) {
                         "scan", "scanSimilar" -> scans.enqueue(call.method, call.arguments as Map<*, *>)
                         "discardScanUpload" -> { scans.discardUpload(call.argument<String>("id")!!); null }
-                        "scanStatus" -> scans.status(call.argument<String>("id")!!)
+                        "scanStatus" -> scans.status(call.argument<String>("id")!!, call.argument<Number>("offset")?.toLong() ?: 0L)
                         "scanHistory" -> scans.history()
                         "samplePreview" -> media.similarEngine.preview(parseCandidate(call.argument<Map<*, *>>("member")!!), call.argument<Number>("timeMillis")!!.toLong())
                         else -> { scans.cancel(call.argument<String>("id")!!); null }

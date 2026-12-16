@@ -294,8 +294,8 @@ abstract class CollectionSource with SourceBase, AlbumMixin, CountryMixin, Place
     eventBus.fire(EntryRemovedEvent(oldEntries));
   }
 
-  void clearEntries() {
-    _disposeAllEntries();
+  void clearEntries({Set<int>? ids}) {
+    _disposeEntries((id, _) => ids == null || ids.contains(id));
     _invalidate();
 
     // do not update directories/locations/tags here

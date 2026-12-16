@@ -54,6 +54,8 @@ class SqfliteLocalMediaDb implements LocalMediaDb {
       await path,
       onCreate: (db, version) => SqfliteLocalMediaDbSchema.createLatestVersion(db),
       onUpgrade: LocalMediaDbUpgrader.upgradeDb,
+      // A restored database can have the current schema version but lack this lookup index.
+      onOpen: SqfliteLocalMediaDbSchema.createLiveDuplicatesIndex,
       version: 20,
     );
 
@@ -265,15 +267,17 @@ class SqfliteLocalMediaDb implements LocalMediaDb {
     for (final slice in chunks) {
       final filter = slice == null ? '' : ' AND contentId IN (${_placeholders(slice.length)})';
       final rows = await _db.rawQuery(
-        'SELECT *, MAX(id) AS id FROM $entryTable WHERE origin = ? AND trashed = ?$filter GROUP BY contentId HAVING COUNT(id) > 1',
+        // Preserve the oldest live ID and its existing metadata, including for groups larger than two.
+        'SELECT e.* FROM $entryTable e WHERE e.origin = ? AND e.trashed = ?$filter '
+        'AND EXISTS (SELECT 1 FROM $entryTable older WHERE older.contentId = e.contentId '
+        'AND older.origin = e.origin AND older.trashed = 0 AND older.id < e.id)',
         [origin, 0, ...?slice],
       );
       duplicates.addAll(rows.map(AvesEntry.fromMap));
     }
     if (duplicates.isNotEmpty) {
-      debugPrint('$runtimeType found duplicates=$duplicates');
+      debugPrint('$runtimeType found ${duplicates.length} duplicate entries');
     }
-    // returns most recent duplicate for each duplicated content ID
     return duplicates;
   }
 

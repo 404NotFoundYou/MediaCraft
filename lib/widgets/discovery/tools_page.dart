@@ -302,10 +302,10 @@ class _WhiteGroup extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: _card(context),
-        border: Border.all(color: _outline(context)),
+    return Material(
+      color: _card(context),
+      shape: RoundedRectangleBorder(
+        side: BorderSide(color: _outline(context)),
         borderRadius: BorderRadius.circular(MediaCraftUi.radiusLarge),
       ),
       child: Column(

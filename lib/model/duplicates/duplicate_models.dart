@@ -114,7 +114,7 @@ class DuplicateGroup {
     id: map['id'] as String,
     sizeBytes: map['sizeBytes'] as int,
     digest: map['digest'] as String,
-    members: (map['members'] as List).map((v) => DuplicateMember.fromMap(v as Map)).toList(growable: false),
+    members: (map['members'] as List).map((v) => DuplicateMember.fromMap(v as Map)).toList(),
     kind: map['kind'] as String? ?? 'exact',
     highConfidence: map['highConfidence'] as bool? ?? false,
     similarityScore: (map['similarityScore'] as num?)?.toDouble(),

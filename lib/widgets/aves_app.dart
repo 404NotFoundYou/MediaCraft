@@ -443,6 +443,16 @@ class _AvesAppState extends State<AvesApp> with WidgetsBindingObserver {
     await device.init();
     await mobileServices.init();
     await settings.init(monitorPlatformSettings: true, shouldSanitize: true);
+    if (!settings.hasAcceptedTerms) {
+      // Pin first-run consent defaults before building the page, preserving any previous choice.
+      if (settings.getBool(SettingKeys.isInstalledAppAccessAllowedKey) == null) {
+        settings.isInstalledAppAccessAllowed = SettingsDefaults.isInstalledAppAccessAllowed;
+      }
+      if (settings.getBool(SettingKeys.isErrorReportingAllowedKey) == null) {
+        settings.isErrorReportingAllowed = SettingsDefaults.isErrorReportingAllowed;
+      }
+      unawaited(settings.setContextualDefaults(widget.flavor));
+    }
     settings.isRotationLocked = await windowService.isRotationLocked();
     settings.longPressTimeoutMillis = await AccessibilityService.getLongPressTimeout();
     settings.areAnimationsRemoved = await AccessibilityService.areAnimationsRemoved();

@@ -1,5 +1,6 @@
 import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/services/duplicate_service.dart';
+import 'package:aves/widgets/duplicates/duplicate_selection.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -13,6 +14,59 @@ void main() {
 
   tearDown(() {
     messenger.setMockMethodCallHandler(channel, null);
+  });
+
+  test('跨页的相似组仍只有一个保留项，对照帧和失败项顺序不变', () async {
+    final offsets = <int?>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      final offset = call.arguments['offset'] as int?;
+      offsets.add(offset);
+      final id = offset == null ? 1 : 2;
+      return {
+        'groups': [
+          {
+            'id': 'video',
+            'sizeBytes': 5,
+            'digest': 'video-1',
+            'kind': 'video',
+            'members': [
+              {'entryId': id, 'uri': 'media/$id', 'sizeBytes': 5},
+            ],
+            'frames': {
+              id: [
+                [0, id * 100, true],
+              ],
+            },
+          },
+        ],
+        'issues': [
+          {'entryId': id + 2, 'uri': 'missing/$id', 'code': 'missing', 'message': '缺少文件'},
+        ],
+        if (offset == null) 'nextOffset': 1024,
+      };
+    });
+    final event = await DuplicateService().watch('report').single as DuplicateScanCompleted;
+    expect(offsets, [null, 1024]);
+    final group = event.result.groups.single;
+    expect(group.members.map((m) => m.entryId), [1, 2]);
+    expect(group.frames[1]!.single.member, 100);
+    expect(group.frames[2]!.single.member, 200);
+    expect(event.result.issues.map((i) => i.entryId), [3, 4]);
+    final selection = DuplicateSelection([group])..select('video', 2, true);
+    expect(selection.selectedIds, {2});
+    selection.keep('video', 2);
+    expect(selection.selectedIds, isEmpty);
+    expect(selection.keepers, {'video': 2});
+  });
+
+  test('后续分页损坏时不发布残缺分组，也不重复请求同一页', () async {
+    var calls = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls++;
+      return {'groups': [], 'issues': [], 'nextOffset': 12};
+    });
+    await expectLater(DuplicateService().watch('report'), emitsError(isA<StateError>()));
+    expect(calls, 2);
   });
 
   test('unknown media size is reported instead of silently skipped', () async {

@@ -240,9 +240,9 @@ class ActivityResultStreamHandler(private val activity: Activity, arguments: Any
         fun onGranted(uri: Uri) {
             ioScope.launch {
                 try {
-                    // truncate is necessary when overwriting a longer file
-                    activity.contentResolver.openOutputStream(uri, "wt")?.use { output ->
-                        StorageUtils.openInputStream(activity, sourceUri)?.use { input ->
+                    checkNotNull(StorageUtils.openInputStream(activity, sourceUri)).use { input ->
+                        // Only truncate an existing document after opening the source successfully.
+                        checkNotNull(activity.contentResolver.openOutputStream(uri, "wt")).use { output ->
                             input.copyTo(output)
                         }
                     }

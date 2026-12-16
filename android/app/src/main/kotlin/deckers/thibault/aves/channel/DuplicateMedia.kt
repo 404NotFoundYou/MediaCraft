@@ -89,38 +89,26 @@ internal fun parseFingerprint(map: Map<*, *>): SimilarFingerprint {
     )
 }
 
-internal fun DuplicateScanOutcome.toMap(cancelled: Boolean): Map<String, Any?> = mapOf(
-    "groups" to groups.mapIndexed { index, group ->
-        mapOf(
-            "id" to "${group.digest.take(16)}-${group.sizeBytes}-$index",
-            "sizeBytes" to group.sizeBytes,
-            "digest" to group.digest,
-            "members" to group.members.map { it.toMap() },
-        )
-    },
-    "issues" to issues.map { it.toMap() },
-    "cancelled" to cancelled,
+internal fun DuplicateGroup.reportGroup(index: Int) = ScanReportGroup(
+    mapOf("id" to "${digest.take(16)}-$sizeBytes-$index", "sizeBytes" to sizeBytes, "digest" to digest),
+    members,
 )
 
-internal fun SimilarScanOutcome.toMap(cancelled: Boolean): Map<String, Any?> = mapOf(
-    "groups" to groups.mapIndexed { index, group ->
-        mapOf(
-            "id" to "${group.kind}-${group.members.firstOrNull()?.entryId ?: -1}-$index",
-            "sizeBytes" to group.members.firstOrNull()?.sizeBytes,
-            "digest" to "${group.kind}-${group.members.firstOrNull()?.entryId ?: -1}",
-            "kind" to group.kind,
-            "highConfidence" to group.highConfidence,
-            "similarityScore" to group.score,
-            "fragment" to group.fragment,
-            "frames" to group.evidence.mapValues { (_, frames) -> frames.map { listOf(it.referenceMillis, it.memberMillis, it.matched) } },
-            "matchedFrames" to group.matchedFrames,
-            "totalFrames" to group.totalFrames,
-            "durationDeltaMillis" to group.durationDeltaMillis,
-            "members" to group.members.map { it.toMap() },
-        )
-    },
-    "issues" to issues.map { it.toMap() },
-    "cancelled" to cancelled,
+internal fun SimilarGroup.reportGroup(index: Int) = ScanReportGroup(
+    mapOf(
+        "id" to "$kind-${members.first().entryId}-$index",
+        "sizeBytes" to members.first().sizeBytes,
+        "digest" to "$kind-${members.first().entryId}",
+        "kind" to kind,
+        "highConfidence" to highConfidence,
+        "similarityScore" to score,
+        "fragment" to fragment,
+        "matchedFrames" to matchedFrames,
+        "totalFrames" to totalFrames,
+        "durationDeltaMillis" to durationDeltaMillis,
+    ),
+    members,
+    evidence,
 )
 
 internal fun DuplicateCandidate.toMap() = mapOf(

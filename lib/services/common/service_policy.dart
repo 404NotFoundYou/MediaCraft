@@ -43,7 +43,7 @@ class ServicePolicy._private() {
   }) {
     Completer<T> taskCompleter;
     _Task<T> task;
-    key ??= platformCall.hashCode;
+    key ??= Object();
     final toResume = _paused.remove(key);
     if (toResume != null) {
       priority = toResume.$1;

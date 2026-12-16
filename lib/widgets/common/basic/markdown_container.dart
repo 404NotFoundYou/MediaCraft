@@ -16,19 +16,16 @@ class const MarkdownContainer({
   @override
   Widget build(BuildContext context) {
     final useTvLayout = settings.useTvLayout;
+    final controller = scrollController ?? PrimaryScrollController.of(context);
 
-    // TODO TLAD remove bridge when this is merged: https://github.com/foresightmobile/flutter_markdown_plus/pull/145
-    // ignore: deprecated_member_use
-    Widget child = MaterialUiCompatibilityBridge(
-      child: Directionality(
-        textDirection: textDirection ?? Directionality.of(context),
-        child: Markdown(
-          data: data,
-          selectable: true,
-          onTapLink: (text, href, title) => AvesApp.launchUrl(href),
-          controller: scrollController,
-          shrinkWrap: true,
-        ),
+    Widget child = Directionality(
+      textDirection: textDirection ?? Directionality.of(context),
+      child: Markdown(
+        data: data,
+        selectable: true,
+        onTapLink: (text, href, title) => AvesApp.launchUrl(href),
+        controller: controller,
+        shrinkWrap: true,
       ),
     );
 
@@ -44,10 +41,16 @@ class const MarkdownContainer({
           ),
         ),
         child: Scrollbar(
+          controller: controller,
           child: child,
         ),
       );
     }
+
+    // The bridge loads localizations asynchronously. Mount the scrollbar and its list in the same frame.
+    // TODO TLAD remove bridge when this is merged: https://github.com/foresightmobile/flutter_markdown_plus/pull/145
+    // ignore: deprecated_member_use
+    child = MaterialUiCompatibilityBridge(child: child);
 
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 8),

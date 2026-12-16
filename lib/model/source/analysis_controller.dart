@@ -1,3 +1,6 @@
+import 'dart:math';
+
+import 'package:aves/services/common/service_policy.dart';
 import 'package:flutter/foundation.dart';
 import 'package:leak_tracker/leak_tracker.dart';
 
@@ -34,4 +37,19 @@ class AnalysisController {
   bool get isStopping => _stopSignal.value;
 
   void enableStopSignal() => _stopSignal.value = true;
+
+  Future<void> processEntries<T>(Iterable<T> entries, Future<void> Function(T) process) async {
+    final iterator = entries.iterator;
+    Future<void> worker() async {
+      while (!isStopping && iterator.moveNext()) {
+        final entry = iterator.current;
+        await scanServicePolicy.call(() async {
+          // Another analysis can occupy the queue while this entry is waiting.
+          if (!isStopping) await process(entry);
+        });
+      }
+    }
+
+    await Future.wait(List.generate(min(entries.length, scanServicePolicy.concurrentTaskMax), (_) => worker()));
+  }
 }

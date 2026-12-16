@@ -145,29 +145,30 @@ internal class DuplicateEngine(
 
         val digestBuckets = digests.entries.groupBy { it.key.sizeBytes to it.value }.values.filter { it.size > 1 }
         for (bucket in digestBuckets) {
-            val pending = bucket.map { it.key }.toMutableList()
-            while (pending.size > 1) {
+            val pending = bucket.mapTo(linkedSetOf()) { it.key }
+            compareGroup@ while (pending.size > 1) {
                 currentCoroutineContext().ensureActive()
-                val representative = pending.removeAt(0)
-                val equal = mutableListOf(representative)
                 val iterator = pending.iterator()
+                val representative = iterator.next()
+                iterator.remove()
+                val equal = mutableListOf(representative)
                 while (iterator.hasNext()) {
                     val candidate = iterator.next()
                     onProgress(processed++, 0, "verifying")
-                    val matches = try {
-                        contentEquals(representative, candidate)
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        issues += DuplicateIssue(candidate, "verify-read-failed", e.message ?: e.javaClass.simpleName)
-                        false
-                    }
-                    if (matches) {
-                        equal += candidate
+                    try {
+                        if (contentEquals(representative, candidate)) equal += candidate
+                    } catch (e: ComparisonReadFailure) {
+                        issues += DuplicateIssue(e.candidate, "verify-read-failed", e.message ?: "无法读取媒体")
+                        if (e.candidate == representative) {
+                            // Keep earlier matches for the next representative. A lone cached file may never have been opened.
+                            if (pending.size == 1) readCandidate(candidate, issues) { it.read() }
+                            continue@compareGroup
+                        }
                         iterator.remove()
                     }
                 }
                 if (equal.size > 1) {
+                    equal.forEach(pending::remove)
                     groups += DuplicateGroup(representative.sizeBytes, digests.getValue(representative), equal)
                 }
             }
@@ -259,21 +260,35 @@ internal class DuplicateEngine(
         }
     }
 
+    private class ComparisonReadFailure(val candidate: DuplicateCandidate, cause: Exception) : Exception(cause.message ?: cause.javaClass.simpleName, cause)
+
+    private inline fun <T> reading(candidate: DuplicateCandidate, block: () -> T): T = try {
+        block()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: ComparisonReadFailure) {
+        throw e
+    } catch (e: Exception) {
+        throw ComparisonReadFailure(candidate, e)
+    }
+
+    private inline fun <T> withComparisonInput(candidate: DuplicateCandidate, read: (InputStream) -> T) =
+        reading(candidate) { source.open(candidate).use(read) }
+
     private suspend fun contentEquals(first: DuplicateCandidate, second: DuplicateCandidate): Boolean {
-        source.open(first).use { left ->
-            source.open(second).use { right ->
+        return withComparisonInput(first) { left ->
+            withComparisonInput(second) { right ->
                 val leftBuffer = ByteArray(DEFAULT_BUFFER_SIZE)
                 val rightBuffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val leftCount = readChunk(left, leftBuffer)
+                do {
+                    val leftCount = reading(first) { readChunk(left, leftBuffer) }
                     val rightCount = readChunk(right, rightBuffer)
                     if (leftCount != rightCount) return false
-                    if (leftCount < 0) return true
                     for (i in 0 until leftCount) {
                         if (leftBuffer[i] != rightBuffer[i]) return false
                     }
-                }
+                } while (leftCount >= 0)
+                true
             }
         }
     }

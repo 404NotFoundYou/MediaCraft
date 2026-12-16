@@ -2,6 +2,7 @@
 // External files: moving.mp4 (12 s), audio-only.mp4, long.mp4 (24 s, changing scenes), short.mp4 (6..16 s cut).
 // After READY, kill the worker process once checkpoint.db contains at least 32 rows, then relaunch.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:aves/model/db/db_sqflite.dart';
@@ -10,8 +11,10 @@ import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/model/duplicates/similar_fingerprint.dart';
 import 'package:aves/model/entry/entry.dart';
 import 'package:aves/services/common/services.dart';
+import 'package:aves/services/device_service.dart';
 import 'package:aves/services/duplicate_service.dart';
 import 'package:aves/utils/android_file_utils.dart';
+import 'package:aves/widgets/duplicates/duplicate_options.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:sqflite/sqflite.dart';
@@ -62,8 +65,23 @@ Future<void> databaseProbe(Directory dir) async {
   final ids = {for (var i = 1; i <= 20000; i++) i};
   final entries = await media.loadEntriesById(ids);
   check(entries.length == ids.length, 'batched ids missing');
+  final indexes = await db.rawQuery('PRAGMA index_list(entry)');
+  check(indexes.any((row) => row['name'] == 'entry_content_id_origin_trashed'), 'missing live media lookup index after upgrade');
+  final duplicateWatch = Stopwatch()..start();
   check((await media.searchLiveDuplicates(1, entries)).single.id == 20000, 'batched duplicate IDs');
+  debugPrint('SCAN_QA DB 20000 rows batched duplicate lookup ${duplicateWatch.elapsedMilliseconds} ms');
   check((await media.searchLiveDuplicates(1, {})).isEmpty, 'empty filter');
+  // Keep the oldest live ID, even if a trashed or unrelated record shares its content ID.
+  for (final id in [20001, 20002, 20003, 20004]) {
+    await db.insert('entry', {'id': id, 'contentId': 1, 'origin': id == 20004 ? 2 : 1, 'trashed': id == 20003 ? 1 : 0, 'uri': 'content://smoke/$id', 'sourceMimeType': 'image/jpeg'});
+  }
+  final duplicates = await media.searchLiveDuplicates(1, entries);
+  final redundant = duplicates.map((entry) => entry.id).toSet();
+  check(redundant.length == 3 && redundant.containsAll({20000, 20001, 20002}), 'multi-row duplicate index');
+  await media.removeIds(redundant);
+  check((await media.searchLiveDuplicates(1, null)).isEmpty, 'duplicate rows left after one pass');
+  check((await media.loadEntriesById({1, 20003, 20004})).length == 3, 'lost keeper, trash or unrelated origin');
+  debugPrint('SCAN_QA PASS duplicate index cleanup preserves keeper, trash and other origins');
   final watch = Stopwatch()..start();
   for (var i = 0; i < 10; i++) {
     check((await media.searchLiveEntries('id-Nam', limit: 9)).single.id == 117, 'substring');
@@ -135,6 +153,98 @@ Future<void> largeScanProbe() async {
   }
 }
 
+// Measure sampled highs, not a hard upper bound. RSS also includes Dart and native allocations.
+Future<T> measure<T>(String stage, Future<T> Function() run) async {
+  var heap = 0, rss = 0, samples = 0;
+  Future<void> sample() async {
+    final sizes = await deviceService.getHeapSizes({MemorySizeType.used, MemorySizeType.max});
+    final used = sizes[MemorySizeType.used]!;
+    final currentRss = ProcessInfo.currentRss;
+    if (used > heap) heap = used;
+    if (currentRss > rss) rss = currentRss;
+    if (samples++ == 0) debugPrint('SCAN_QA START $stage maxHeap=${sizes[MemorySizeType.max]}');
+  }
+
+  await sample();
+  final timer = Timer.periodic(const Duration(milliseconds: 100), (_) => unawaited(sample()));
+  try {
+    return await run();
+  } finally {
+    timer.cancel();
+    await sample();
+    debugPrint('SCAN_QA MEMORY $stage samples=$samples heap=$heap rss=$rss');
+  }
+}
+
+Future<void> largeReportProbe(Directory dir) async {
+  // Unknown sizes generate real input issues without requiring thousands of on-disk files.
+  const count = 20000;
+  final prefix = 'content://smoke/${'album/' * 220}';
+  final entries = List.generate(count, (i) => AvesEntry.fromMap({'id': i + 1, 'uri': '$prefix$i', 'sourceMimeType': 'image/jpeg', 'origin': 1}));
+  try {
+    final scan = await measure('scan', () => duplicateService.scan(entries).last) as DuplicateScanCompleted;
+    check(scan.result.issues.length == count && scan.result.groups.isEmpty, 'incomplete large report');
+  } finally {
+    for (final entry in entries) {
+      entry.dispose();
+    }
+  }
+  final id = (await duplicateService.history()).first['id'] as String;
+  final root = Directory(await getDatabasesPath()).parent;
+  final bytes = await File('${root.path}/no_backup/duplicate-scans/$id/result').length();
+  check(bytes > 24 * 1024 * 1024, 'test report must exceed 1/8 of a 192 MiB heap');
+  final restored = await measure('restore', () => duplicateService.watch(id).last) as DuplicateScanCompleted;
+  final result = restored.result;
+  check(result.issues.length == count && result.issues.map((issue) => issue.entryId).toSet().length == count, 'lost issues on reload');
+  for (final format in ['csv', 'json']) {
+    final file = File('${dir.path}/report.$format');
+    final csv = format == 'csv';
+    await measure(format, () => writeDuplicateReport(file, result, csv: csv));
+    // These synthetic fields contain neither newlines nor braces. Count without reloading the whole file.
+    final text = file.openRead().transform(utf8.decoder);
+    final rows = csv ? await text.transform(const LineSplitter()).length - 1 : await text.map((s) => '{'.allMatches(s).length).reduce((a, b) => a + b) - 1;
+    check(rows == count, 'lost $format rows: $rows');
+    debugPrint('SCAN_QA PASS $format rows=$rows bytes=${await file.length()}');
+  }
+  debugPrint('SCAN_QA PASS large report bytes=$bytes');
+}
+
+Future<void> movedAlbumProbe(Directory dir) async {
+  final album = await Directory('${dir.path}/album').create();
+  final entries = <AvesEntry>[];
+  try {
+    for (var i = 0; i < 940; i++) {
+      final file = await File('${album.path}/image-$i.jpg').writeAsBytes([1, 2, 3]);
+      entries.add(
+        AvesEntry.fromMap({
+          'id': 20000 + i,
+          'uri': file.uri.toString(),
+          'path': file.path,
+          'sourceMimeType': 'image/jpeg',
+          'sizeBytes': 3,
+          'dateModifiedMillis': file.lastModifiedSync().millisecondsSinceEpoch,
+          'origin': 1,
+        }),
+      );
+    }
+    final first = await duplicateService.scan(entries).last as DuplicateScanCompleted;
+    check(first.result.groups.single.members.length == entries.length && first.result.issues.isEmpty, 'missing duplicate copies');
+    // Reuse the original metadata so every moved file hits the digest cache before byte verification.
+    await album.rename('${dir.path}/moved');
+    final second = await duplicateService.scan(entries).last as DuplicateScanCompleted;
+    final result = second.result;
+    check(result.groups.isEmpty && result.issues.length == entries.length && result.issues.map((i) => i.entryId).toSet().containsAll(entries.map((e) => e.id)), 'missing album must report each URI once');
+    final id = (await duplicateService.history()).first['id'] as String;
+    final restored = await duplicateService.watch(id).last as DuplicateScanCompleted;
+    check(restored.result.issues.length == entries.length, 'lost missing album report on reopen');
+    debugPrint('SCAN_QA PASS moved album, one issue per cached file and history reload');
+  } finally {
+    for (final entry in entries) {
+      entry.dispose();
+    }
+  }
+}
+
 Future<void> probe() async {
   final dir = await Directory.systemTemp.createTemp('duplicate-qa-');
   final fixture = Directory('/storage/emulated/0/Android/data/com.mediacraft.app.libre.debug/files');
@@ -155,6 +265,8 @@ Future<void> probe() async {
     }
     await databaseProbe(dir);
     await largeScanProbe();
+    await movedAlbumProbe(dir);
+    await largeReportProbe(dir);
     final moving = File('${fixture.path}/moving.mp4');
     final audio = File('${fixture.path}/audio-only.mp4');
     Map<String, Object?> member(int id, File file) => {

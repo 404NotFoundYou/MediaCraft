@@ -8,14 +8,12 @@ import 'package:aves/model/metadata/catalog.dart';
 import 'package:aves/model/source/analysis_controller.dart';
 import 'package:aves/model/source/collection_source.dart';
 import 'package:aves/model/source/filter_summary.dart';
-import 'package:aves/services/common/service_policy.dart';
 import 'package:aves/services/common/services.dart';
 import 'package:aves_model/aves_model.dart';
 import 'package:collection/collection.dart';
 
 mixin TagMixin on SourceBase {
   static const commitCountThreshold = 500;
-  static const _stopCheckCountThreshold = 50;
 
   List<String>? _sortedTags;
 
@@ -59,28 +57,18 @@ mixin TagMixin on SourceBase {
 
     final newMetadata = <CatalogMetadata>{};
 
-    var stopCheckCount = 0;
-    await Future.wait(
-      candidateEntries.map((entry) async {
-        await scanServicePolicy.call(() async {
-          if (++stopCheckCount >= _stopCheckCountThreshold) {
-            stopCheckCount = 0;
-            if (controller.isStopping) return;
-          }
-
-          await entry.catalog(background: true, force: force, persist: true);
-          if (entry.isCatalogued) {
-            newMetadata.add(entry.catalogMetadata!);
-            if (newMetadata.length >= commitCountThreshold) {
-              final todo = Set.of(newMetadata);
-              newMetadata.clear();
-              await commitPendingData(todo);
-            }
-          }
-          setProgress(done: ++progressDone, total: progressTotal);
-        });
-      }),
-    );
+    await controller.processEntries(candidateEntries, (entry) async {
+      await entry.catalog(background: true, force: force, persist: true);
+      if (entry.isCatalogued) {
+        newMetadata.add(entry.catalogMetadata!);
+        if (newMetadata.length >= commitCountThreshold) {
+          final todo = Set.of(newMetadata);
+          newMetadata.clear();
+          await commitPendingData(todo);
+        }
+      }
+      setProgress(done: ++progressDone, total: progressTotal);
+    });
 
     await commitPendingData(newMetadata);
     return true;

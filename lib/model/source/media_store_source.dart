@@ -226,20 +226,26 @@ class MediaStoreSource extends CollectionSource {
       knownEntries.where((entry) => !entry.isDisposed).forEach((entry) => entry.dispose());
       return;
     }
-    final knownLiveEntries = knownEntries.where((entry) => !entry.trashed).toSet();
     final isLargeCollection = knownEntries.length > 100000;
-    if (isLargeCollection && settings.isErrorReportingAllowed) {
-      // disable error reporting for large collections, to prevent noisy OOM reports
-      settings.isErrorReportingAllowed = false;
-    }
     unawaited(reportService.setCustomKey('is_large_collection', isLargeCollection));
     unawaited(reportService.log('$runtimeType found ${knownEntries.length} known entries'));
 
     debugPrint('$runtimeType load ${stopwatch.elapsed} check known entries and paths');
-    final knownPathByContentId = <int, String?>{
-      for (final entry in knownLiveEntries)
-        if (entry.contentId case final int id) id: entry.path,
-    };
+    // Keep the oldest live index when an older database contains multiple rows per item.
+    final knownEntryByContentId = <int, AvesEntry>{};
+    final redundant = <AvesEntry>{};
+    for (final entry in knownEntries) {
+      final id = entry.contentId;
+      if (entry.trashed || id == null) continue;
+      final previous = knownEntryByContentId[id];
+      if (previous == null || entry.id < previous.id) {
+        if (previous != null) redundant.add(previous);
+        knownEntryByContentId[id] = entry;
+      } else {
+        redundant.add(entry);
+      }
+    }
+    final knownPathByContentId = knownEntryByContentId.map((id, entry) => MapEntry(id, entry.path));
     final (:removed, :moved) = await mediaStoreService.checkKnownEntries(knownPathByContentId, scoped: scopeDirectory != null).onError<Object>((error, stack) {
       knownEntries.where((entry) => !entry.isDisposed).forEach((entry) => entry.dispose());
       Error.throwWithStackTrace(error, stack);
@@ -255,7 +261,10 @@ class MediaStoreSource extends CollectionSource {
     } finally {
       if (_disposed) knownEntries.where((entry) => !entry.isDisposed).forEach((entry) => entry.dispose());
     }
-    final removedEntries = knownEntries.where((entry) => removedContentIds.contains(entry.contentId)).toSet();
+    if (topEntries.isNotEmpty && redundant.isNotEmpty) {
+      clearEntries(ids: redundant.map((entry) => entry.id).toSet());
+    }
+    final removedEntries = removedContentIds.map(knownEntryByContentId.remove).nonNulls.toSet()..addAll(redundant);
     knownEntries.removeAll(removedEntries);
     removedEntries.where((entry) => !entry.isDisposed).forEach((entry) => entry.dispose());
 
@@ -273,7 +282,7 @@ class MediaStoreSource extends CollectionSource {
 
     debugPrint('$runtimeType load ${stopwatch.elapsed} load metadata');
     if (scopeDirectory != null) {
-      final ids = knownLiveEntries.map((entry) => entry.id).toSet();
+      final ids = knownEntries.where((entry) => !entry.trashed).map((entry) => entry.id).toSet();
       await loadCatalogMetadata(ids: ids);
       if (_disposed) return;
       await loadAddresses(ids: ids);
@@ -316,9 +325,9 @@ class MediaStoreSource extends CollectionSource {
       await _loadNewEntries(
         analysisController: analysisController,
         directory: scopeDirectory,
-        knownLiveEntries: knownLiveEntries,
+        knownEntryByContentId: knownEntryByContentId,
         knownDateByContentId: {
-          for (final entry in knownLiveEntries) entry.contentId: entry.dateModifiedMillis,
+          for (final entry in knownEntryByContentId.values) entry.contentId: entry.dateModifiedMillis,
           // Some apps move media without updating its modification date.
           for (final id in moved) id: null,
         },
@@ -332,7 +341,7 @@ class MediaStoreSource extends CollectionSource {
   Future<void> _loadNewEntries({
     required AnalysisController? analysisController,
     required String? directory,
-    required Set<AvesEntry> knownLiveEntries,
+    required Map<int, AvesEntry> knownEntryByContentId,
     required Map<int?, int?> knownDateByContentId,
   }) async {
     unawaited(reportService.log('$runtimeType load (new) start'));
@@ -356,8 +365,6 @@ class MediaStoreSource extends CollectionSource {
 
     // fetch new & modified entries
     debugPrint('$runtimeType load ${stopwatch.elapsed} fetch new entries');
-    final knownContentIds = knownDateByContentId.keys.toSet();
-    final knownEntryByContentId = Map.fromEntries(knownLiveEntries.map((entry) => MapEntry(entry.contentId, entry)));
     final iterator = StreamIterator<AvesEntry>(mediaStoreService.getEntries(knownDateByContentId, directory: directory));
     _entryLoadIterators.add(iterator);
     try {
@@ -367,9 +374,7 @@ class MediaStoreSource extends CollectionSource {
           entry.dispose();
           continue;
         }
-        final contentId = entry.contentId;
-        final existingEntry = knownContentIds.contains(contentId) ? knownEntryByContentId[contentId] : null;
-        entry.id = existingEntry?.id ?? localMediaDb.nextId;
+        entry.id = knownEntryByContentId[entry.contentId]?.id ?? localMediaDb.nextId;
         newEntries.add(entry);
         setProgress(done: newEntries.length, total: 0);
       }
@@ -378,17 +383,8 @@ class MediaStoreSource extends CollectionSource {
         debugPrint('$runtimeType load ${stopwatch.elapsed} save ${newEntries.length} new entries');
         await localMediaDb.insertEntries(newEntries);
         if (_disposed) return;
-        final duplicates = await localMediaDb.searchLiveDuplicates(EntryOrigins.mediaStoreContent, newEntries);
+        await _discardDuplicateIndexes(newEntries);
         if (_disposed) return;
-        if (duplicates.isNotEmpty) {
-          debugPrint('Loading entries yielded duplicates=${duplicates.join(', ')}');
-          await localMediaDb.removeIds(duplicates.map((v) => v.id).toSet());
-          if (_disposed) return;
-          for (final duplicate in duplicates) {
-            final duplicateId = duplicate.id;
-            newEntries.removeWhere((v) => duplicateId == v.id);
-          }
-        }
         await Future.forEach(newEntries.where((v) => v.trashed), (entry) async {
           final trashDetails = entry.trashDetails;
           if (trashDetails != null) {
@@ -418,6 +414,24 @@ class MediaStoreSource extends CollectionSource {
         if (!identical(getEntryById(entry.id), entry) && !entry.isDisposed) entry.dispose();
       }
       await iterator.cancel();
+    }
+  }
+
+  Future<void> _discardDuplicateIndexes(Set<AvesEntry> entries, {Set<String>? retry}) async {
+    final duplicates = await localMediaDb.searchLiveDuplicates(EntryOrigins.mediaStoreContent, entries);
+    if (duplicates.isEmpty) return;
+    try {
+      if (_disposed) return;
+      final ids = duplicates.map((entry) => entry.id).toSet();
+      await localMediaDb.removeIds(ids);
+      retry?.addAll(duplicates.map((entry) => entry.uri));
+      entries.removeWhere((entry) {
+        if (!ids.contains(entry.id)) return false;
+        entry.dispose();
+        return true;
+      });
+    } finally {
+      duplicates.where((entry) => !entry.isDisposed).forEach((entry) => entry.dispose());
     }
   }
 
@@ -482,7 +496,7 @@ class MediaStoreSource extends CollectionSource {
       if (changedUriByContentId.isNotEmpty) {
         for (final entry in allEntries) {
           final id = entry.contentId;
-          if (id != null && changedUriByContentId.containsKey(id)) {
+          if (!entry.trashed && id != null && changedUriByContentId.containsKey(id)) {
             existingEntryByContentId.putIfAbsent(id, () => entry);
             if (existingEntryByContentId.length == changedUriByContentId.length) break;
           }
@@ -541,20 +555,8 @@ class MediaStoreSource extends CollectionSource {
         await localMediaDb.insertEntries(newEntries);
         if (_disposed) return {};
 
-        // TODO TLAD find duplication cause
-        final duplicates = await localMediaDb.searchLiveDuplicates(EntryOrigins.mediaStoreContent, newEntries);
+        await _discardDuplicateIndexes(newEntries, retry: tempUris);
         if (_disposed) return {};
-        if (duplicates.isNotEmpty) {
-          debugPrint('$runtimeType refreshUris duplicates=${duplicates.join(', ')}');
-          // post-error cleanup
-          await localMediaDb.removeIds(duplicates.map((v) => v.id).toSet());
-          if (_disposed) return {};
-          for (final duplicate in duplicates) {
-            final duplicateId = duplicate.id;
-            newEntries.removeWhere((v) => duplicateId == v.id);
-            tempUris.add(duplicate.uri);
-          }
-        }
 
         addEntries(newEntries);
         await analyze(analysisController, entries: newEntries);

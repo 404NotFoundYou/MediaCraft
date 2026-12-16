@@ -1,5 +1,4 @@
 import 'package:aves/app_flavor.dart';
-import 'package:aves/model/settings/defaults.dart';
 import 'package:aves/model/settings/settings.dart';
 import 'package:aves/theme/durations.dart';
 import 'package:aves/theme/icons.dart';
@@ -34,16 +33,6 @@ class _WelcomePageState extends State<WelcomePage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _termsLoader = DefaultAssetBundle.of(context).loadString(_termsPath);
-    _initWelcomeSettings();
-  }
-
-  void _initWelcomeSettings() {
-    // this should be done outside of `initState`/`build`
-    settings.setContextualDefaults(context.read<AppFlavor>());
-    // explicitly set consent values to current defaults
-    // so they are not subject to future default changes
-    settings.isInstalledAppAccessAllowed = SettingsDefaults.isInstalledAppAccessAllowed;
-    settings.isErrorReportingAllowed = SettingsDefaults.isErrorReportingAllowed;
   }
 
   @override
@@ -118,6 +107,7 @@ class _WelcomePageState extends State<WelcomePage> {
                                   ),
                                   Flexible(
                                     child: ListView(
+                                      primary: false,
                                       shrinkWrap: true,
                                       children: _buildControls(context),
                                     ),
@@ -245,10 +235,10 @@ class _WelcomePageState extends State<WelcomePage> {
     return [
       ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: MarkdownContainer.mobileMaxWidth),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: colors.surfaceContainerLow,
-            border: Border.all(color: colors.outlineVariant),
+        child: Material(
+          color: colors.surfaceContainerLow,
+          shape: RoundedRectangleBorder(
+            side: BorderSide(color: colors.outlineVariant),
             borderRadius: BorderRadius.circular(MediaCraftUi.radiusMedium),
           ),
           child: Padding(

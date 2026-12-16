@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
+import 'dart:io';
 
 import 'package:aves/services/common/services.dart';
 import 'package:aves/widgets/duplicates/duplicate_options.dart';
@@ -17,6 +17,7 @@ import 'package:aves/widgets/common/basic/scaffold.dart';
 import 'package:aves/widgets/common/thumbnail/image.dart';
 import 'package:aves/widgets/duplicates/duplicate_selection.dart';
 import 'package:aves_model/aves_model.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 enum DuplicateScanScope { all, photos, videos }
@@ -63,6 +64,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
   Object? _scanError;
   bool _scanning = false;
   bool _submitting = false;
+  bool _exporting = false;
   DuplicateSelection? _selection;
 
   DuplicateFilters _filters = const DuplicateFilters();
@@ -200,9 +202,21 @@ class _DuplicatePageState extends State<DuplicatePage> {
           });
         }
       } else if (action == 'json' || action == 'csv') {
-        final report = duplicateReport(_visibleResult(_result!), csv: action == 'csv');
-        final saved = await storageService.createFile(basename: 'MediaCraft-${DateTime.now().millisecondsSinceEpoch}.$action', mimeType: action == 'csv' ? 'text/csv' : 'application/json', bytes: utf8.encode(report));
-        if (mounted && saved != null) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(saved ? '已导出扫描报告' : '导出失败')));
+        if (_exporting) return;
+        setState(() => _exporting = true);
+        Directory? directory;
+        try {
+          final report = _visibleResult(_result!);
+          directory = await Directory.systemTemp.createTemp('duplicate-report-');
+          final file = File('${directory.path}/report.$action');
+          await writeDuplicateReport(file, report, csv: action == 'csv');
+          if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+          final saved = await storageService.copyFile(basename: 'MediaCraft-${DateTime.now().millisecondsSinceEpoch}', mimeType: action == 'csv' ? 'text/csv' : 'application/json', sourceUri: file.uri.toString());
+          if (mounted && saved != null) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(saved ? '已导出扫描报告' : '导出失败')));
+        } finally {
+          if (mounted) setState(() => _exporting = false);
+          await directory?.delete(recursive: true);
+        }
       } else {
         final policy = DuplicateKeeper.values.byName(action);
         var folder = '';
@@ -425,9 +439,9 @@ class _DuplicatePageState extends State<DuplicatePage> {
       appBar: AppBar(
         title: const Text('重复媒体清理'),
         actions: [
-          IconButton(tooltip: '筛选扫描范围', onPressed: _scanning || _submitting ? null : () => _menu('filters'), icon: const Icon(Icons.filter_alt_outlined)),
+          IconButton(tooltip: '筛选扫描范围', onPressed: _scanning || _submitting || _exporting ? null : () => _menu('filters'), icon: const Icon(Icons.filter_alt_outlined)),
           PopupMenuButton<String>(
-            enabled: !_scanning && !_submitting,
+            enabled: !_scanning && !_submitting && !_exporting,
             tooltip: '扫描记录与选项',
             onSelected: _menu,
             itemBuilder: (_) => [
@@ -469,7 +483,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
                       ),
                       const SizedBox(height: 10),
                       FilledButton.icon(
-                        onPressed: _submitting || selectedEntries.isEmpty ? null : _reviewAndDelete,
+                        onPressed: _submitting || _exporting || selectedEntries.isEmpty ? null : _reviewAndDelete,
                         style: FilledButton.styleFrom(
                           minimumSize: const Size.fromHeight(48),
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
@@ -490,7 +504,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
       mode: _mode,
       scope: _scope,
       scanning: _scanning,
-      submitting: _submitting,
+      submitting: _submitting || _exporting,
       progress: _progress,
       onModeChanged: _changeMode,
       onScopeChanged: (scope) => setState(() {
@@ -503,8 +517,9 @@ class _DuplicatePageState extends State<DuplicatePage> {
       onCancel: _cancelScan,
     );
     Widget withControls(Widget content) => ListView(children: [controls, content]);
-    if (_scanError != null) {
-      return withControls(_Message(icon: Icons.error_outline, text: '扫描失败：$_scanError'));
+    if (_scanError case final error?) {
+      final message = error is PlatformException ? error.message ?? error.code : error.toString();
+      return withControls(_Message(icon: Icons.error_outline, text: '扫描失败：$message'));
     }
     if (_scanning) return withControls(_Message(icon: Icons.fact_check_outlined, text: _mode == DuplicateScanMode.exact ? '正在核对文件内容。你可以随时取消，扫描本身不会删除文件。' : '正在分析图片和视频指纹。你可以随时取消，扫描本身不会删除文件。'));
     final result = _result;
@@ -550,15 +565,17 @@ class _DuplicatePageState extends State<DuplicatePage> {
           child: ExpansionTile(
             leading: const Icon(Icons.warning_amber),
             title: Text('${result.issues.length} 项读取问题'),
-            children: result.issues
-                .map(
-                  (issue) => ListTile(
-                    dense: true,
-                    title: Text(issue.message),
-                    subtitle: issue.uri.isEmpty ? null : Text(issue.uri),
-                  ),
-                )
-                .toList(),
+            children: [
+              _reportRows(
+                context,
+                result.issues,
+                (issue) => ListTile(
+                  dense: true,
+                  title: Text(issue.message),
+                  subtitle: issue.uri.isEmpty ? null : Text(issue.uri),
+                ),
+              ),
+            ],
           ),
         ),
     ];
@@ -712,6 +729,20 @@ class _ScanControls extends StatelessWidget {
   }
 }
 
+// The outer list only virtualizes groups. Bound the viewport inside a large group or issue list too.
+Widget _reportRows<T>(BuildContext context, List<T> items, Widget Function(T) buildRow) {
+  if (items.length <= 8) return Column(children: items.map(buildRow).toList());
+  return ConstrainedBox(
+    constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .6),
+    child: ListView.builder(
+      primary: false,
+      shrinkWrap: true,
+      itemCount: items.length,
+      itemBuilder: (context, index) => buildRow(items[index]),
+    ),
+  );
+}
+
 class _DuplicateGroupCard extends StatelessWidget {
   const new({
     required this.group,
@@ -768,17 +799,16 @@ class _DuplicateGroupCard extends StatelessWidget {
               onChanged: (id) {
                 if (enabled && id != null) onKeeperChanged(id);
               },
-              child: Column(
-                children: [
-                  for (final entry in entries)
-                    _DuplicateEntryTile(
-                      entry: entry,
-                      keeper: entry.id == keeperId,
-                      selected: selectedIds.contains(entry.id),
-                      enabled: enabled,
-                      onSelected: (value) => onSelectionChanged(entry.id, value),
-                    ),
-                ],
+              child: _reportRows(
+                context,
+                entries,
+                (entry) => _DuplicateEntryTile(
+                  entry: entry,
+                  keeper: entry.id == keeperId,
+                  selected: selectedIds.contains(entry.id),
+                  enabled: enabled,
+                  onSelected: (value) => onSelectionChanged(entry.id, value),
+                ),
               ),
             ),
           ],

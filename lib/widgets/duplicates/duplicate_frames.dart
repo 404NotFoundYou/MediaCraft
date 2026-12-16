@@ -10,10 +10,17 @@ Future<void> showDuplicateFrames(BuildContext context, DuplicateGroup group, Dup
       for (final frame in group.frames[member.entryId] ?? []) (member: member, frame: frame),
   ];
   final cache = <(int, int), Future<Uint8List?>>{};
+  Future<Uint8List?> preview(DuplicateMember member, int time) {
+    final key = (member.entryId, time);
+    final image = cache.remove(key) ?? service.preview(member, time);
+    if (cache.length >= 32) cache.remove(cache.keys.first);
+    return cache[key] = image;
+  }
+
   Widget thumb(DuplicateMember member, int time) => Column(
     children: [
       FutureBuilder<Uint8List?>(
-        future: cache.putIfAbsent((member.entryId, time), () => service.preview(member, time)),
+        future: preview(member, time),
         builder: (context, state) {
           final bytes = state.data;
           return SizedBox(

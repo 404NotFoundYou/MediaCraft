@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/model/entry/entry.dart';
@@ -51,21 +52,51 @@ enum DuplicateKeeper {
   }
 }
 
-String duplicateReport(DuplicateScanResult result, {required bool csv}) {
-  final rows = [
-    for (final group in result.groups)
-      for (final member in group.members)
-        {'group': group.id, 'kind': group.fragment ? 'clip' : group.kind, 'score': group.similarityScore, 'id': member.entryId, 'uri': member.uri, 'path': member.path, 'bytes': member.sizeBytes, 'error': null},
-    for (final issue in result.issues) {'group': null, 'kind': 'issue', 'score': null, 'id': issue.entryId, 'uri': issue.uri, 'path': null, 'bytes': null, 'error': '${issue.code} ${issue.message}'},
-  ];
-  if (!csv) return const JsonEncoder.withIndent('  ').convert({'cancelled': result.cancelled, 'rows': rows});
+Iterable<String> duplicateReportChunks(DuplicateScanResult result, {required bool csv}) sync* {
+  final unsafeCell = RegExp(r'^\s*[=+@\-\t\r]');
   String cell(Object? value) {
     var text = value?.toString() ?? '';
-    if (value is String && RegExp(r'^\s*[=+@\-\t\r]').hasMatch(text)) text = "'$text";
+    if (value is String && unsafeCell.hasMatch(text)) text = "'$text";
     return '"${text.replaceAll('"', '""')}"';
   }
 
-  return ['group,kind,score,id,uri,path,bytes,error', for (final row in rows) row.values.map(cell).join(',')].join('\r\n');
+  Iterable<Map<String, Object?>> rows() sync* {
+    for (final group in result.groups) {
+      for (final member in group.members) {
+        yield {'group': group.id, 'kind': group.fragment ? 'clip' : group.kind, 'score': group.similarityScore, 'id': member.entryId, 'uri': member.uri, 'path': member.path, 'bytes': member.sizeBytes, 'error': null};
+      }
+    }
+    for (final issue in result.issues) {
+      yield {'group': null, 'kind': 'issue', 'score': null, 'id': issue.entryId, 'uri': issue.uri, 'path': null, 'bytes': null, 'error': '${issue.code} ${issue.message}'};
+    }
+  }
+
+  final buffer = StringBuffer(csv ? 'group,kind,score,id,uri,path,bytes,error' : '{"cancelled":${result.cancelled},"rows":[');
+  var first = true;
+  for (final row in rows()) {
+    if (csv) {
+      buffer.write('\r\n${row.values.map(cell).join(',')}');
+    } else {
+      if (!first) buffer.write(',');
+      buffer.write(jsonEncode(row));
+    }
+    first = false;
+    if (buffer.length >= 32768) {
+      yield buffer.toString();
+      buffer.clear();
+    }
+  }
+  if (!csv) buffer.write(']}');
+  if (buffer.isNotEmpty) yield buffer.toString();
+}
+
+Future<void> writeDuplicateReport(File file, DuplicateScanResult result, {required bool csv}) async {
+  final sink = file.openWrite();
+  try {
+    await sink.addStream(Stream.fromIterable(duplicateReportChunks(result, csv: csv)).transform(utf8.encoder));
+  } finally {
+    await sink.close();
+  }
 }
 
 Future<DuplicateFilters?> chooseDuplicateFilters(BuildContext context, DuplicateFilters current, Iterable<String> albums) async {

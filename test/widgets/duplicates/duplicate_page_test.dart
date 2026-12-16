@@ -11,6 +11,7 @@ import 'package:aves/services/duplicate_service.dart';
 import 'package:aves/services/media/media_fetch_service.dart';
 import 'package:aves/widgets/duplicates/duplicate_page.dart';
 import 'package:collection/collection.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -67,6 +68,72 @@ void main() {
     final keeperCheckbox = find.byWidgetPredicate((widget) => widget is Checkbox && widget.semanticLabel == '清理 ${fixture.keeperEntry.bestTitle}');
     expect(tester.widget<Checkbox>(keeperCheckbox).onChanged, isNull, reason: '保留项始终不能被勾选清理');
     expect(tester.widget<Checkbox>(duplicateCheckbox).value, isTrue, reason: '离开视口后重建卡片不能丢失勾选');
+  });
+
+  testWidgets('单个大组按需加载缩略图，滚到末项切换保留项后不会误选', (tester) async {
+    final fixture = _DuplicatePageFixture();
+    final entries = fixture.source.entries;
+    for (var id = 3; id <= 120; id++) {
+      entries.add(FakeMediaStoreService.newImage('/DCIM', 'copy$id', id: id));
+    }
+    fixture.service.result = DuplicateScanResult(
+      groups: [DuplicateGroup(id: 'copies', sizeBytes: 42, digest: 'same', members: entries.map(DuplicateMember.fromEntry).toList())],
+      issues: const [],
+      cancelled: false,
+    );
+    await fixture.pump(tester, moveAction: (context, {required entries, required beforeMove}) async => false);
+    expect(find.byType(Checkbox).evaluate().length, lessThan(20), reason: '不能为同一组的所有副本同时加载缩略图');
+
+    final last = find.byWidgetPredicate((w) => w is Checkbox && w.semanticLabel == '清理 ${entries.last.bestTitle}');
+    await tester.ensureVisible(find.byType(Scrollable).last);
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(last, 600, scrollable: find.byType(Scrollable).last);
+    await Scrollable.ensureVisible(tester.element(last), alignment: .5);
+    await tester.pumpAndSettle();
+    await tester.tap(last);
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 项'), findsOneWidget);
+    await tester.tap(find.byWidgetPredicate((w) => w is RadioListTile<int> && w.value == entries.last.id));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Checkbox>(last).onChanged, isNull);
+    expect(find.text('已选 0 项'), findsOneWidget);
+  });
+
+  testWidgets('大量读取问题按需展示并能查看最后一条', (tester) async {
+    final fixture = _DuplicatePageFixture();
+    final issues = <DuplicateIssue>[];
+    for (var id = 3; id <= 122; id++) {
+      final entry = FakeMediaStoreService.newImage('/DCIM', 'missing$id', id: id);
+      fixture.source.entries.add(entry);
+      issues.add(DuplicateIssue(entryId: id, uri: entry.uri, code: 'read-failed', message: '无法读取 $id'));
+    }
+    fixture.service.result = DuplicateScanResult(groups: const [], issues: issues, cancelled: false);
+    await fixture.pump(tester, moveAction: (context, {required entries, required beforeMove}) async => false);
+    await tester.tap(find.text('120 项读取问题'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('无法读取 ').evaluate().length, lessThan(20), reason: '展开读取问题不能创建整份报告的所有行');
+    await tester.ensureVisible(find.byType(Scrollable).last);
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.text(issues.last.message), 500, scrollable: find.byType(Scrollable).last);
+    await tester.pumpAndSettle();
+    expect(find.text(issues.last.message), findsOneWidget);
+  });
+
+  testWidgets('报告过大时说明如何重扫，重试后不再展示旧错误', (tester) async {
+    final fixture = _DuplicatePageFixture();
+    const message = '扫描报告过大，请缩小扫描范围后重新扫描';
+    fixture.service.scanError = PlatformException(code: 'scan-failed', message: message);
+    await fixture.pump(tester, moveAction: (context, {required entries, required beforeMove}) async => false);
+    expect(find.text('扫描失败：$message'), findsOneWidget, reason: '报告被拒绝时应直接显示恢复办法，不能把平台异常参数交给用户');
+    expect(find.byType(Checkbox), findsNothing);
+
+    fixture.service.scanError = null;
+    await tester.tap(find.text('开始扫描'));
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pumpAndSettle();
+    expect(fixture.service.scanCalls, 2);
+    expect(find.textContaining(message), findsNothing);
+    expect(find.text('1 组完全重复媒体'), findsOneWidget);
   });
 
   testWidgets('取消确认不会进入移动流程', (tester) async {
@@ -230,6 +297,7 @@ class _PendingThumbnailService extends FakeMediaFetchService {
 class _FakeDuplicateService extends DuplicateService {
   late DuplicateScanResult result;
   late DuplicateVerification verification;
+  PlatformException? scanError;
   int scanCalls = 0;
   int verificationCalls = 0;
 
@@ -239,6 +307,7 @@ class _FakeDuplicateService extends DuplicateService {
   @override
   Stream<DuplicateScanEvent> scan(Iterable<AvesEntry> entries, {bool onlyNew = false}) {
     scanCalls++;
+    if (scanError case final error?) return Stream.error(error);
     return Stream.value(DuplicateScanCompleted(result));
   }
 

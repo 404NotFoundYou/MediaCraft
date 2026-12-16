@@ -1,9 +1,10 @@
 import 'dart:async';
-import 'dart:math' as math;
+import 'dart:collection';
 
 import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/model/entry/entry.dart';
 import 'package:aves/services/common/channel.dart';
+import 'package:collection/collection.dart';
 import 'package:flutter/services.dart';
 
 final duplicateService = DuplicateService();
@@ -27,15 +28,12 @@ class DuplicateService {
     String? uploadId;
     try {
       // Freeze mutable entries and the visible selection before yielding between batches.
-      final snapshot = entries.map(DuplicateMember.fromEntry).toList(growable: false);
-      const batchSize = 256;
-      var offset = 0;
-      do {
-        final end = math.min(offset + batchSize, snapshot.length);
+      final batches = Queue.of(entries.map(DuplicateMember.fromEntry).slices(256));
+      if (batches.isEmpty) batches.add(const []);
+      while (batches.isNotEmpty) {
         final members = <Map<String, Object?>>[];
         final issues = <Map<String, Object?>>[];
-        for (; offset < end; offset++) {
-          final member = snapshot[offset];
+        for (final member in batches.removeFirst()) {
           if (member.sizeBytes < 0) {
             issues.add({'entryId': member.entryId, 'uri': member.uri, 'code': 'invalid-size', 'message': '媒体大小未知'});
           } else {
@@ -46,12 +44,12 @@ class DuplicateService {
           'members': members,
           'issues': issues,
           'onlyNew': onlyNew,
-          'more': end < snapshot.length,
+          'more': batches.isNotEmpty,
           'uploadId': ?uploadId,
         });
         if (id == null || (uploadId != null && id != uploadId)) throw StateError('扫描任务未创建');
         uploadId = id;
-      } while (offset < snapshot.length);
+      }
       final id = uploadId;
       _jobId = id;
       starting.complete(id);
@@ -69,14 +67,38 @@ class DuplicateService {
 
   Stream<DuplicateScanEvent> watch(String id) async* {
     _jobId = id;
+    final groups = <DuplicateGroup>[];
+    final issues = <DuplicateIssue>[];
+    int? offset;
     while (true) {
-      final data = await _channel.invokeMapMethod('scanStatus', {'id': id});
+      final data = await _channel.invokeMapMethod('scanStatus', {'id': id, 'offset': ?offset});
       if (data == null) throw StateError('读取扫描状态失败');
       if (data.containsKey('groups')) {
-        final result = DuplicateScanResult.fromMap(data);
-        yield DuplicateScanCompleted(result);
-        return;
+        final page = DuplicateScanResult.fromMap(data);
+        if (page.cancelled || (offset == null && data['nextOffset'] == null)) {
+          yield DuplicateScanCompleted(page);
+          return;
+        }
+        for (final group in page.groups) {
+          // Consecutive slices of the same group must share a single keeper and selection.
+          if (groups.isNotEmpty && groups.last.id == group.id) {
+            groups.last.members.addAll(group.members);
+            groups.last.frames.addAll(group.frames);
+          } else {
+            groups.add(group);
+          }
+        }
+        issues.addAll(page.issues);
+        final next = data['nextOffset'] as int?;
+        if (next == null) {
+          yield DuplicateScanCompleted(DuplicateScanResult(groups: groups, issues: issues, cancelled: false));
+          return;
+        }
+        if (next <= (offset ?? 0)) throw StateError('扫描报告分页位置无效');
+        offset = next;
+        continue;
       }
+      if (offset != null) throw StateError('扫描报告不完整');
       yield DuplicateScanProgress(processed: data['processed'] as int, total: data['total'] as int, stage: data['stage'] as String);
       await Future<void>.delayed(const Duration(milliseconds: 500));
     }
