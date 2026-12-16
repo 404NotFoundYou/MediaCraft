@@ -1,5 +1,5 @@
-In v0.6.14:
-- Speed up batch copies, moves, and analysis of selected items in large libraries.
-- Load place summaries together and find date groups faster while scrolling.
-- Submit duplicate scans in batches and skip redundant writes during incremental scans.
+In v0.6.15:
+- Fix crashes when scanning moved or unreadable files and reopening duplicate results.
+- Reduce memory use when viewing large reports and exporting JSON or CSV.
+- Fix background analysis, duplicate gallery indexes, and first-launch settings.
 Full changelog available on GitHub
