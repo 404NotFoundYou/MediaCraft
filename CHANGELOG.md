@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## <a id="unreleased"></a>[Unreleased]
 
+## <a id="v0.6.17"></a>[v0.6.17] - 2026-12-23
+
+### Fixed
+
+- 修复重复媒体清理在图库刷新后继续使用过期条目对象导致的闪退风险。最终移动前会重新绑定当前条目，缺失条目会中止并提示刷新结果。
+
 ## <a id="v0.6.16"></a>[v0.6.16] - 2026-12-23
 
 ### Fixed

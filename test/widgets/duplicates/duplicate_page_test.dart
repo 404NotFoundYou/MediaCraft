@@ -295,6 +295,30 @@ void main() {
     expect(movedEntries, {fixture.deleteEntry});
     expect(fixture.service.scanCalls, 2);
   });
+
+  testWidgets('图库在最终复核前刷新时使用当前条目对象，避免移动过期媒体对象', (tester) async {
+    final fixture = _DuplicatePageFixture();
+    final refreshedDelete = fixture.deleteEntry.copyWith();
+    AvesEntry? movedEntry;
+    await fixture.pump(
+      tester,
+      moveAction: (context, {required entries, required beforeMove}) async {
+        fixture.source.entries = {fixture.keeperEntry, refreshedDelete};
+        if (!await beforeMove()) return false;
+        movedEntry = entries.single;
+        return true;
+      },
+    );
+
+    await fixture.selectDuplicate(tester);
+    await fixture.openReview(tester);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('复核并继续'));
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+
+    expect(movedEntry, same(refreshedDelete));
+    expect(fixture.service.verificationCalls, 1);
+  });
 }
 
 class _DuplicatePageFixture {

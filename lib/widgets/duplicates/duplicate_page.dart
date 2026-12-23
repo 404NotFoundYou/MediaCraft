@@ -305,7 +305,15 @@ class _DuplicatePageState extends State<DuplicatePage> {
       await _showOperationError(context.l10n.duplicateResultsChanged, initialStateIssue);
       return;
     }
-    final selectedEntriesSnapshot = selectionSnapshot.selectedIds.map((id) => widget.source.getEntryById(id)!).toSet();
+    final selectedEntriesSnapshot = <AvesEntry>{};
+    for (final id in selectionSnapshot.selectedIds) {
+      final entry = widget.source.getEntryById(id);
+      if (entry == null) {
+        await _showOperationError(context.l10n.duplicateResultsChanged, context.l10n.duplicateMissing(id.toString()));
+        return;
+      }
+      selectedEntriesSnapshot.add(entry);
+    }
     final selectedBytesSnapshot = selectedEntriesSnapshot.fold(0, (sum, entry) => sum + (entry.sizeBytes ?? 0));
     if (selectedEntriesSnapshot.isEmpty) return;
 
@@ -334,17 +342,19 @@ class _DuplicatePageState extends State<DuplicatePage> {
     );
     if (confirmed != true || !mounted) return;
 
+    final entriesForMove = {...selectedEntriesSnapshot};
     setState(() => _submitting = true);
     var operationFinished = false;
     try {
       operationFinished = await widget.moveAction(
         context,
-        entries: selectedEntriesSnapshot,
+        entries: entriesForMove,
         beforeMove: () => _verifyBeforeMove(
           result: result,
           selection: selectionSnapshot,
           involvedIds: involvedIds,
           expectedMembers: expectedMembers,
+          entriesForMove: entriesForMove,
         ),
       );
     } catch (error) {
@@ -369,6 +379,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
     required DuplicateSelectionSnapshot selection,
     required Set<int> involvedIds,
     required Map<int, DuplicateMember> expectedMembers,
+    required Set<AvesEntry> entriesForMove,
   }) async {
     final stateIssue = _validateCurrentEntries(involvedIds, expectedMembers);
     if (stateIssue != null) {
@@ -414,6 +425,9 @@ class _DuplicatePageState extends State<DuplicatePage> {
       await _showOperationError(context.l10n.duplicateResultsChanged, finalStateIssue);
       return false;
     }
+    entriesForMove
+      ..clear()
+      ..addAll(selection.selectedIds.map(widget.source.getEntryById).whereType<AvesEntry>());
     return true;
   }
 

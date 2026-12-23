@@ -1,5 +1,4 @@
-In v0.6.16:
-- Protect files during copy and trash recovery, and keep private media out of system search suggestions.
-- Preserve favorites, covers, and playback progress after external edits.
-- Fix background analysis and duplicate history. Cancel scans during preparation and review the scope before rescanning.
+In v0.6.17:
+- Prevent duplicate-media cleanup from using stale entries after the gallery refreshes before the final move.
+- Abort safely with a refresh message when a selected item is no longer available.
 Full changelog available on GitHub
