@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:aves/l10n/l10n.dart';
 import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/model/entry/entry.dart';
 import 'package:aves/model/entry/extensions/favourites.dart';
+import 'package:aves/widgets/common/extensions/build_context.dart';
 import 'package:flutter/material.dart';
 
 class DuplicateFilters {
@@ -29,15 +31,21 @@ class DuplicateFilters {
 }
 
 enum DuplicateKeeper {
-  first('扫描排序首项'),
-  resolution('最高分辨率'),
-  largest('最大文件'),
-  newest('最新文件'),
-  favourite('收藏优先'),
-  directory('指定目录优先');
+  first,
+  resolution,
+  largest,
+  newest,
+  favourite,
+  directory;
 
-  new(this.label);
-  final String label;
+  String label(AppLocalizations l10n) => switch (this) {
+    first => l10n.duplicateFirst,
+    resolution => l10n.duplicateResolution,
+    largest => l10n.duplicateLargest,
+    newest => l10n.duplicateNewest,
+    favourite => l10n.duplicateFavourite,
+    directory => l10n.duplicateDirectory,
+  };
 
   int? choose(List<AvesEntry> entries, String folder) {
     num rank(AvesEntry e) => switch (this) {
@@ -112,19 +120,19 @@ Future<DuplicateFilters?> chooseDuplicateFilters(BuildContext context, Duplicate
       builder: (context, refresh) {
         TextFormField sizeField(bool minimum) => TextFormField(
           initialValue: minimum ? minSize : maxSize,
-          decoration: InputDecoration(labelText: minimum ? '最小大小（MiB）' : '最大大小（MiB）'),
+          decoration: InputDecoration(labelText: minimum ? context.l10n.duplicateMinSize : context.l10n.duplicateMaxSize),
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
           onChanged: (text) => minimum ? minSize = text : maxSize = text,
           validator: (text) {
             if (text == null || text.trim().isEmpty) return null;
             final value = double.tryParse(text.trim());
-            if (value == null || !value.isFinite || value < 0) return '请输入非负数';
-            if (!minimum && value < (double.tryParse(minSize) ?? 0)) return '不能小于最小值';
+            if (value == null || !value.isFinite || value < 0) return context.l10n.duplicateSizeInvalid;
+            if (!minimum && value < (double.tryParse(minSize) ?? 0)) return context.l10n.duplicateSizeOrder;
             return null;
           },
         );
         return AlertDialog(
-          title: const Text('筛选扫描范围'),
+          title: Text(context.l10n.duplicateFilter),
           content: SingleChildScrollView(
             child: Form(
               key: form,
@@ -133,10 +141,10 @@ Future<DuplicateFilters?> chooseDuplicateFilters(BuildContext context, Duplicate
                 children: [
                   DropdownButton<String>(
                     isExpanded: true,
-                    hint: const Text('全部相册'),
+                    hint: Text(context.l10n.duplicateAllAlbums),
                     value: album,
                     items: [
-                      const DropdownMenuItem(child: Text('全部相册')),
+                      DropdownMenuItem(child: Text(context.l10n.duplicateAllAlbums)),
                       for (final dir in choices)
                         DropdownMenuItem(
                           value: dir,
@@ -147,7 +155,7 @@ Future<DuplicateFilters?> chooseDuplicateFilters(BuildContext context, Duplicate
                   ),
                   TextFormField(
                     initialValue: folder,
-                    decoration: const InputDecoration(labelText: '目录路径（含子目录）'),
+                    decoration: InputDecoration(labelText: context.l10n.duplicateFolder),
                     onChanged: (v) => folder = v,
                   ),
                   sizeField(true),
@@ -157,21 +165,21 @@ Future<DuplicateFilters?> chooseDuplicateFilters(BuildContext context, Duplicate
                       final range = await showDateRangePicker(context: context, firstDate: DateTime(1800), lastDate: DateTime(2200), initialDateRange: dates);
                       if (range != null && context.mounted) refresh(() => dates = range);
                     },
-                    child: Text(dates == null ? '选择拍摄日期范围' : '${dates!.start.toLocal().toString().split(' ').first} — ${dates!.end.toLocal().toString().split(' ').first}'),
+                    child: Text(dates == null ? context.l10n.duplicateDateRange : '${dates!.start.toLocal().toString().split(' ').first} — ${dates!.end.toLocal().toString().split(' ').first}'),
                   ),
-                  CheckboxListTile(contentPadding: EdgeInsets.zero, title: const Text('仅显示含新增媒体的分组'), value: onlyNew, onChanged: (v) => refresh(() => onlyNew = v ?? false)),
+                  CheckboxListTile(contentPadding: EdgeInsets.zero, title: Text(context.l10n.duplicateOnlyNew), value: onlyNew, onChanged: (v) => refresh(() => onlyNew = v ?? false)),
                 ],
               ),
             ),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(context, const DuplicateFilters()), child: const Text('重置')),
-            TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+            TextButton(onPressed: () => Navigator.pop(context, const DuplicateFilters()), child: Text(context.l10n.resetTooltip)),
+            TextButton(onPressed: () => Navigator.pop(context), child: Text(context.l10n.cancelTooltip)),
             FilledButton(
               onPressed: () {
                 if (form.currentState!.validate()) Navigator.pop(context, DuplicateFilters(album: album, directory: folder.trim(), dates: dates, minMiB: double.tryParse(minSize), maxMiB: double.tryParse(maxSize), onlyNew: onlyNew));
               },
-              child: const Text('应用'),
+              child: Text(context.l10n.applyTooltip),
             ),
           ],
         );

@@ -33,10 +33,10 @@ class FakeAvesDb extends Fake implements LocalMediaDb {
   Future<Set<AvesEntry>> loadEntries({int? origin, String? directory}) => SynchronousFuture({});
 
   @override
-  Future<void> insertEntries(Set<AvesEntry> entries) => SynchronousFuture(null);
+  Future<void> insertEntries(Set<AvesEntry> entries, {Set<int> refreshedIds = const {}}) => SynchronousFuture(null);
 
   @override
-  Future<void> updateEntry(int id, AvesEntry entry) => SynchronousFuture(null);
+  Future<void> updateEntry(int id, AvesEntry entry, {Set<EntryDataType> invalidate = const {}, bool clearTrash = false}) => SynchronousFuture(null);
 
   @override
   Future<Set<AvesEntry>> searchLiveDuplicates(int origin, Set<AvesEntry>? entries) => SynchronousFuture({});

@@ -15,7 +15,7 @@ abstract class MediaStoreService {
   Future<Map<String, int>?> getGenerationByVolume();
 
   // knownEntries: map of contentId -> dateModifiedMillis
-  Stream<AvesEntry> getEntries(Map<int?, int?> knownEntries, {String? directory});
+  Stream<AvesEntry> getEntries(Map<int?, int?> knownEntries, {String? directory, Map<int, int?> knownSizes = const {}});
 
   // returns media URI
   Future<Uri?> scanFile(String path, String mimeType);
@@ -59,11 +59,12 @@ class PlatformMediaStoreService implements MediaStoreService {
   }
 
   @override
-  Stream<AvesEntry> getEntries(Map<int?, int?> knownEntries, {String? directory}) {
+  Stream<AvesEntry> getEntries(Map<int?, int?> knownEntries, {String? directory, Map<int, int?> knownSizes = const {}}) {
     try {
       return _stream
           .receiveBroadcastStream(<String, Object?>{
             'knownEntries': knownEntries,
+            'knownSizes': knownSizes,
             'directory': directory,
           })
           .where((event) => event is Map)

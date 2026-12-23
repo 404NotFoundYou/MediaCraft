@@ -47,6 +47,10 @@ void main() {
     await setUpServices();
     db.failInsert = false;
     db.insertCalls = 0;
+    db.failUpdate = false;
+    db.updates.clear();
+    db.refreshed.clear();
+    fetch.reads = fetch.decoderClears = 0;
     db.cachedMedia = {};
     db.removedIds.clear();
     db.duplicates = null;
@@ -229,6 +233,8 @@ void main() {
     expect(source.allEntries, {moved});
     expect(moved.id, old.id, reason: '路径变更应保留条目身份和已有索引关系');
     expect(moved.dateModifiedMillis, old.dateModifiedMillis);
+    expect(db.refreshed, {old.id}, reason: '冷启动替换索引也必须使旧指纹和派生信息失效');
+    expect(fetch.decoderClears, 1);
     expect(source.loadedScope, scope);
     expect(db.removedIds, {missing.id});
   });
@@ -319,6 +325,51 @@ void main() {
     source.releaseAnalysis.complete();
     await Future<void>.delayed(Duration.zero);
     expect(entry.isDisposed, isTrue);
+  });
+
+  test('同一媒体外部改名后保留用户记录，读写失败也不能提前清空原数据', () async {
+    const album = '${FakeStorageService.primaryPath}Pictures/test';
+    final source = MediaStoreSource();
+    await _initSource(source);
+    final entry = FakeMediaStoreService.newImage(album, 'original');
+    source.addEntries({entry}, notify: false);
+    final uri = entry.uri;
+    expect(await source.refreshUris({uri}), {uri}, reason: '暂时读不到的媒体要重试而非删除');
+    expect(source.getEntryById(entry.id), same(entry));
+    db.failUpdate = true;
+    fetch.entries = {entry.copyWith(path: '$album/renamed.jpg')};
+    await expectLater(source.refreshUris({uri}), throwsStateError);
+    expect(entry.path, '$album/original.jpg', reason: '写回失败不能让下次比对误认为已完成刷新');
+    db.failUpdate = false;
+    fetch.reads = 0;
+    fetch.entries = {entry.copyWith(path: '$album/renamed.jpg')};
+    expect(await source.refreshUris({uri}), isEmpty);
+    expect(fetch.reads, 1);
+    expect(entry.path, '$album/renamed.jpg');
+    expect(db.updates.single, isNot(contains(EntryDataType.references)));
+    expect(db.removedIds, isEmpty);
+  });
+
+  test('保留时间戳的编辑仍刷新大小、宽高和文件类型，未变化时不重复编目', () async {
+    final source = MediaStoreSource();
+    await _initSource(source);
+    final entry = FakeMediaStoreService.newImage('${FakeStorageService.primaryPath}Pictures', 'edit');
+    source.addEntries({entry}, notify: false);
+    for (final change in [
+      (AvesEntry e) => e.copyWith()..sizeBytes = 123456,
+      (AvesEntry e) => e.copyWith(width: 500, height: 700),
+      (AvesEntry e) => e.copyWith(sourceMimeType: 'image/png'),
+    ]) {
+      final incoming = change(entry);
+      fetch.entries = {incoming};
+      expect(await source.refreshUris({entry.uri}), isEmpty);
+      expect(incoming.isDisposed, isTrue);
+    }
+    fetch.entries = {entry.copyWith()};
+    expect(await source.refreshUris({entry.uri}), isEmpty);
+    expect((entry.sizeBytes, entry.width, entry.height, entry.sourceMimeType), (123456, 500, 700, 'image/png'));
+    expect(db.updates, hasLength(3));
+    expect(fetch.decoderClears, 3);
   });
 
   test('重复 contentId 仍刷新原先的首个条目，索引优化不改变选择语义', () async {
@@ -428,7 +479,16 @@ Future<void> _initSource(MediaStoreSource source) async {
 }
 
 class _FaultDb extends FakeAvesDb {
-  bool failInsert = false;
+  bool failInsert = false, failUpdate = false;
+  final updates = <Set<EntryDataType>>[];
+
+  @override
+  Future<void> updateEntry(int id, AvesEntry entry, {Set<EntryDataType> invalidate = const {}, bool clearTrash = false}) async {
+    if (failUpdate) throw StateError('cannot save');
+    updates.add(invalidate);
+  }
+
+  final refreshed = <int>{};
   int insertCalls = 0;
   Set<AvesEntry> cachedMedia = {};
   final removedIds = <int>{};
@@ -455,22 +515,29 @@ class _FaultDb extends FakeAvesDb {
 
   @override
   Future<void> removeIds(Set<int> ids, {Set<EntryDataType>? dataTypes}) async {
-    if (dataTypes == null) removedIds.addAll(ids);
+    if (dataTypes == null || dataTypes.contains(EntryDataType.references)) removedIds.addAll(ids);
   }
 
   @override
-  Future<void> insertEntries(Set<AvesEntry> entries) async {
+  Future<void> insertEntries(Set<AvesEntry> entries, {Set<int> refreshedIds = const {}}) async {
     insertCalls++;
+    refreshed.addAll(refreshedIds);
     if (failInsert) throw StateError('database write failed');
   }
 }
 
 class _ControlledFetchService extends FakeMediaFetchService {
+  int reads = 0, decoderClears = 0;
+
+  @override
+  Future<void> clearDecoders() async => decoderClears++;
+
   Completer<AvesEntry?>? response;
   Completer<void>? started;
 
   @override
   Future<AvesEntry?> getEntry(String uri, String? mimeType, {bool allowUnsized = false}) async {
+    reads++;
     final pending = response;
     if (pending != null) {
       if (started != null && !started!.isCompleted) started!.complete();
@@ -517,14 +584,14 @@ class _ControlledMediaStoreService extends FakeMediaStoreService {
   Future<({List<int> moved, List<int> removed})> checkKnownEntries(Map<int, String?> knownPathById, {bool scoped = false}) => checkPaths?.call(knownPathById, scoped) ?? super.checkKnownEntries(knownPathById, scoped: scoped);
 
   @override
-  Stream<AvesEntry> getEntries(Map<int?, int?> knownEntries, {String? directory}) => loadEntries?.call(knownEntries, directory) ?? entryStream?.stream ?? super.getEntries(knownEntries, directory: directory);
+  Stream<AvesEntry> getEntries(Map<int?, int?> knownEntries, {String? directory, Map<int, int?> knownSizes = const {}}) => loadEntries?.call(knownEntries, directory) ?? entryStream?.stream ?? super.getEntries(knownEntries, directory: directory);
 }
 
 class _SelectionProbeSource extends MediaStoreSource {
   Set<AvesEntry>? refreshed;
 
   @override
-  Future<void> refreshEntries(Set<AvesEntry> entries, Set<EntryDataType> dataTypes) async {
+  Future<void> refreshEntries(Set<AvesEntry> entries, Set<EntryDataType> dataTypes, {Map<AvesEntry, AvesEntry> snapshots = const {}}) async {
     refreshed = entries;
   }
 }

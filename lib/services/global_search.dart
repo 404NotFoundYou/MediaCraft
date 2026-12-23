@@ -1,12 +1,17 @@
+import 'dart:convert';
 import 'dart:ui';
 
 import 'package:aves/model/device.dart';
+import 'package:aves/model/entry/origins.dart';
 import 'package:aves/model/entry/sort.dart';
+import 'package:aves/model/favourites.dart';
+import 'package:aves/model/filters/filters.dart';
 import 'package:aves/model/settings/settings.dart';
 import 'package:aves/services/common/channel.dart';
 import 'package:aves/services/common/services.dart';
 import 'package:aves/theme/format.dart';
 import 'package:aves/utils/android_file_utils.dart';
+import 'package:aves_model/aves_model.dart';
 import 'package:collection/collection.dart';
 import 'package:equatable/equatable.dart';
 import 'package:flutter/services.dart';
@@ -48,7 +53,7 @@ Future<void> _init() async {
   _channel.setMethodCallHandler((call) async {
     switch (call.method) {
       case 'getSuggestions':
-        return await _getSuggestions(call.arguments);
+        return await getGlobalSearchSuggestions(call.arguments);
       default:
         throw PlatformException(code: 'not-implemented', message: 'failed to handle method=${call.method}');
     }
@@ -60,33 +65,68 @@ Future<void> _init() async {
   }
 }
 
-Future<List<Map<String, String?>>> _getSuggestions(Object? args) async {
+Future<List<Map<String, String?>>> getGlobalSearchSuggestions(Object? args) async {
+  if (args is! Map || args['query'] is! String) return [];
+  final query = args['query'] as String;
   final suggestions = <Map<String, String?>>[];
-  if (args is Map) {
-    final query = args['query'];
-    final localeName = args['locale'];
-    final use24hour = args['use24hour'];
-    debugPrint('getSuggestions query=$query, localeName=$localeName use24hour=$use24hour');
-
-    if (query is String) {
-      final entries = (await localMediaDb.searchLiveEntries(query, limit: 9)).toList();
-      final catalogMetadata = await localMediaDb.loadCatalogMetadataById(entries.map((entry) => entry.id).toSet());
-      catalogMetadata.forEach((metadata) => entries.firstWhereOrNull((entry) => entry.id == metadata.id)?.catalogMetadata = metadata);
-      entries.sort(AvesEntrySort.compareByDate);
-
-      suggestions.addAll(
-        entries.map((entry) {
+  const limit = 9;
+  try {
+    // This background engine outlives a query. Do not use its cached privacy settings.
+    await settings.reload();
+    final hidden = <CollectionFilter>[];
+    for (final raw in settings.getStringList(SettingKeys.hiddenFiltersKey) ?? <String>[]) {
+      final map = jsonDecode(raw);
+      final filter = CollectionFilter.fromJson(map);
+      // Container filters normally skip unknown children. A partial privacy rule is unsafe here.
+      if (filter == null || !const DeepCollectionEquality().equals(map, filter.toJsonMap())) return [];
+      hidden.add(filter);
+    }
+    final vaultRoot = androidFileUtils.vaultRoot;
+    if (vaultRoot.isEmpty) return [];
+    if (hidden.isNotEmpty) await favourites.init();
+    // Keep the common first query small. Skip long runs of hidden results in larger pages.
+    var pageSize = limit;
+    var offset = 0;
+    while (suggestions.length < limit) {
+      final entries = (await localMediaDb.searchLiveEntries(query, limit: pageSize, offset: offset)).toList();
+      if (entries.isEmpty) break;
+      try {
+        final byId = {for (final entry in entries) entry.id: entry};
+        final ids = byId.keys.toSet();
+        for (final metadata in await localMediaDb.loadCatalogMetadataById(ids)) {
+          byId[metadata.id]?.catalogMetadata = metadata;
+        }
+        if (hidden.isNotEmpty) {
+          for (final address in await localMediaDb.loadAddressesById(ids)) {
+            byId[address.id]?.addressDetails = address;
+          }
+        }
+        entries.sort(AvesEntrySort.compareByDate);
+        for (final entry in entries) {
+          final path = entry.path;
+          if (entry.trashed || entry.origin != EntryOrigins.mediaStoreContent || path == null || !pContext.isAbsolute(path) || path.startsWith(vaultRoot)) continue;
+          if (hidden.any((filter) => filter.test(entry))) continue;
           final date = entry.bestDate;
-          return {
+          suggestions.add({
             'mimeType': entry.mimeType,
             'data': entry.uri,
             'title': entry.bestTitle,
-            'subtitle': date != null ? formatDateTime(date, settings.avesLocale, use24hour) : null,
+            'subtitle': date != null ? formatDateTime(date, settings.avesLocale, args['use24hour']) : null,
             'iconUri': entry.uri,
-          };
-        }),
-      );
+          });
+          if (suggestions.length == limit) break;
+        }
+      } finally {
+        entries.forEach((entry) => entry.dispose());
+      }
+      if (entries.length < pageSize) break;
+      offset += entries.length;
+      pageSize = 256;
     }
+  } catch (error, stack) {
+    // The platform still offers its search shortcut when visibility cannot be established.
+    await reportService.recordError(error, stack);
+    return [];
   }
   return suggestions;
 }

@@ -47,13 +47,13 @@ class MediaStoreImageProvider : ImageProvider() {
     fun fetchAll(
         context: Context,
         knownEntries: Map<Long?, Long?>,
+        knownSizes: Map<Long, Long?>,
         directory: String?,
         handleNewEntry: NewEntryHandler,
     ) {
         Log.d(LOG_TAG, "fetching all media store items for ${knownEntries.size} known entries, directory=$directory")
-        val isModified = fun(contentId: Long, dateModifiedMillis: Long): Boolean {
-            val knownDate = knownEntries[contentId]
-            return knownDate == null || knownDate < dateModifiedMillis
+        val isModified = fun(contentId: Long, dateModifiedMillis: Long, sizeBytes: Long): Boolean {
+            return mediaRowChanged(knownEntries[contentId], knownSizes[contentId], dateModifiedMillis, sizeBytes)
         }
         val handleNew: NewEntryHandler
         var selection: String? = null
@@ -97,7 +97,7 @@ class MediaStoreImageProvider : ImageProvider() {
         var found = false
         val fetched = arrayListOf<FieldMap>()
         val id = uri.tryParseId()
-        val alwaysValid: NewEntryChecker = fun(_: Long, _: Long): Boolean = true
+        val alwaysValid: NewEntryChecker = fun(_: Long, _: Long, _: Long): Boolean = true
         val onSuccess: NewEntryHandler = fun(entry: FieldMap) { fetched.add(entry) }
         fun tryFetch(contentUri: Uri, projection: Array<String>, fileMimeType: String? = null): Boolean = try {
             fetchFrom(context, alwaysValid, onSuccess, contentUri, projection, fileMimeType = fileMimeType)
@@ -234,7 +234,8 @@ class MediaStoreImageProvider : ImageProvider() {
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idColumn)
                 val dateModifiedMillis = cursor.getInt(dateModifiedSecsColumn) * 1000L
-                if (isValidEntry(id, dateModifiedMillis)) {
+                val sizeBytes = cursor.getLong(sizeColumn)
+                if (isValidEntry(id, dateModifiedMillis, sizeBytes)) {
                     // for multiple items, `contentUri` is the root without ID,
                     // but for single items, `contentUri` already contains the ID
                     val itemUri = if (contentUriContainsId) contentUri else ContentUris.withAppendedId(contentUri, id)
@@ -263,7 +264,7 @@ class MediaStoreImageProvider : ImageProvider() {
                                 EntryFields.WIDTH to width,
                                 EntryFields.HEIGHT to height,
                                 EntryFields.SOURCE_ROTATION_DEGREES to if (orientationColumn != -1) cursor.getInt(orientationColumn) else 0,
-                                EntryFields.SIZE_BYTES to cursor.getLong(sizeColumn),
+                                EntryFields.SIZE_BYTES to sizeBytes,
                                 EntryFields.DATE_ADDED_SECS to cursor.getInt(dateAddedSecsColumn),
                                 EntryFields.DATE_MODIFIED_MILLIS to dateModifiedMillis,
                                 EntryFields.SOURCE_DATE_TAKEN_MILLIS to if (dateTakenColumn != -1) cursor.getLong(dateTakenColumn) else null,
@@ -768,7 +769,11 @@ object MediaColumns {
 
 typealias NewEntryHandler = (entry: FieldMap) -> Unit
 
-private typealias NewEntryChecker = (contentId: Long, dateModifiedMillis: Long) -> Boolean
+private typealias NewEntryChecker = (contentId: Long, dateModifiedMillis: Long, sizeBytes: Long) -> Boolean
+
+// MediaStore timestamps have second precision. A same-second edit can still change the bytes.
+internal fun mediaRowChanged(knownDate: Long?, knownSize: Long?, dateModifiedMillis: Long, sizeBytes: Long): Boolean =
+    knownDate == null || knownDate / 1000 != dateModifiedMillis / 1000 || knownSize != sizeBytes
 
 private const val MEDIA_ID_BATCH_SIZE = 500
 

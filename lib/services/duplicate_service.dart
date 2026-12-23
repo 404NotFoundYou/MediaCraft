@@ -12,7 +12,8 @@ final duplicateService = DuplicateService();
 class DuplicateService {
   static const _channel = AvesMethodChannel('deckers.thibault/aves/duplicates');
 
-  Completer<String>? _starting;
+  Completer<String?>? _starting;
+  bool _cancelStarting = false;
   String? _jobId;
 
   Stream<DuplicateScanEvent> scan(Iterable<AvesEntry> entries, {bool onlyNew = false}) => _start(entries, false, onlyNew);
@@ -20,9 +21,11 @@ class DuplicateService {
   Stream<DuplicateScanEvent> scanSimilar(Iterable<AvesEntry> entries, {bool onlyNew = false}) => _start(entries, true, onlyNew);
 
   Stream<DuplicateScanEvent> _start(Iterable<AvesEntry> entries, bool similar, bool onlyNew) async* {
-    final starting = Completer<String>();
+    final starting = Completer<String?>();
     if (_starting != null) throw StateError('正在启动扫描');
     _starting = starting;
+    _cancelStarting = false;
+    _jobId = null;
     // Cancellation can arrive before the worker ID is returned.
     starting.future.ignore();
     String? uploadId;
@@ -48,6 +51,11 @@ class DuplicateService {
           'uploadId': ?uploadId,
         });
         if (id == null || (uploadId != null && id != uploadId)) throw StateError('扫描任务未创建');
+        if (_cancelStarting && batches.isNotEmpty) {
+          uploadId = null;
+          await _channel.invokeMethod('discardScanUpload', {'id': id});
+          break;
+        }
         uploadId = id;
       }
       final id = uploadId;
@@ -60,7 +68,11 @@ class DuplicateService {
     } finally {
       _starting = null;
     }
-    yield* watch(_jobId!);
+    if (uploadId == null) {
+      yield const DuplicateScanCompleted(DuplicateScanResult(groups: [], issues: [], cancelled: true));
+    } else {
+      yield* watch(uploadId);
+    }
   }
 
   Future<List<Map>> history() async => (await _channel.invokeListMethod<Map>('scanHistory')) ?? [];
@@ -105,11 +117,21 @@ class DuplicateService {
   }
 
   Future<void> cancel() async {
-    final id = _starting == null ? _jobId : await _starting!.future;
+    final starting = _starting;
+    if (starting != null) _cancelStarting = true;
+    final id = starting == null ? _jobId : await starting.future;
     if (id != null) await _channel.invokeMethod('cancel', {'id': id});
   }
 
   Future<Uint8List?> preview(DuplicateMember member, int timeMillis) => _channel.invokeMethod<Uint8List>('samplePreview', {'member': member.toMap(), 'timeMillis': timeMillis});
+
+  bool _validSelection(DuplicateGroup group, List<DuplicateMember> members) {
+    if (members.length < 2 || members.length > group.members.length) return false;
+    final candidates = {for (final member in group.members) (member.entryId, member.uri)};
+    final ids = <int>{};
+    final uris = <String>{};
+    return members.every((member) => ids.add(member.entryId) && uris.add(member.uri) && candidates.contains((member.entryId, member.uri)));
+  }
 
   Future<DuplicateVerification> verifySelection({
     required DuplicateGroup group,
@@ -117,16 +139,7 @@ class DuplicateService {
     required Iterable<DuplicateMember> deleteMembers,
   }) async {
     final members = <DuplicateMember>[keeper, ...deleteMembers];
-    final distinctEntryIds = members.map((member) => member.entryId).toSet();
-    final distinctUris = members.map((member) => member.uri).toSet();
-    if (members.length < 2 ||
-        distinctEntryIds.length != members.length ||
-        distinctUris.length != members.length ||
-        members.any(
-          (member) => !group.members.any(
-            (candidate) => candidate.entryId == member.entryId && candidate.uri == member.uri,
-          ),
-        )) {
+    if (!_validSelection(group, members)) {
       return const DuplicateVerification(
         valid: false,
         issues: [
@@ -156,18 +169,7 @@ class DuplicateService {
     required Iterable<DuplicateMember> deleteMembers,
   }) async {
     final members = <DuplicateMember>[keeper, ...deleteMembers];
-    final distinctEntryIds = members.map((member) => member.entryId).toSet();
-    final distinctUris = members.map((member) => member.uri).toSet();
-    if (group.fragment ||
-        group.kind == 'exact' ||
-        members.length < 2 ||
-        distinctEntryIds.length != members.length ||
-        distinctUris.length != members.length ||
-        members.any(
-          (member) => !group.members.any(
-            (candidate) => candidate.entryId == member.entryId && candidate.uri == member.uri,
-          ),
-        )) {
+    if (group.fragment || group.kind == 'exact' || !_validSelection(group, members)) {
       return const DuplicateVerification(
         valid: false,
         issues: [

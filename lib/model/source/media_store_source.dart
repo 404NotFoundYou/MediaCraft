@@ -5,6 +5,7 @@ import 'dart:async';
 
 import 'package:aves/model/covers.dart';
 import 'package:aves/model/dynamic_albums.dart';
+import 'package:aves/model/entry/cache.dart';
 import 'package:aves/model/entry/entry.dart';
 import 'package:aves/model/entry/origins.dart';
 import 'package:aves/model/favourites.dart';
@@ -296,17 +297,6 @@ class MediaStoreSource extends CollectionSource {
       // trash
       await loadTrashDetails();
       if (_disposed) return;
-      unawaited(
-        deleteExpiredTrash().then(
-          (deletedUris) {
-            if (!_disposed && deletedUris.isNotEmpty) {
-              debugPrint('evicted ${deletedUris.length} expired items from the trash');
-              removeEntries(deletedUris, includeTrash: true);
-            }
-          },
-          onError: (error) => debugPrint('failed to evict expired trash error=$error'),
-        ),
-      );
     }
     updateDerivedFilters();
 
@@ -349,6 +339,7 @@ class MediaStoreSource extends CollectionSource {
 
     // items to add to the collection
     final newEntries = <AvesEntry>{};
+    final refreshedIds = <int>{};
 
     // recover untracked trash items
     debugPrint('$runtimeType load ${stopwatch.elapsed} recover untracked entries');
@@ -361,11 +352,26 @@ class MediaStoreSource extends CollectionSource {
       // set media store as origin of recovered items, because they would be managed by it if restored
       recoveredEntries.forEach((entry) => entry.origin = EntryOrigins.mediaStoreContent);
       newEntries.addAll(recoveredEntries);
+      unawaited(
+        deleteExpiredTrash().then(
+          (deletedUris) {
+            if (!_disposed && deletedUris.isNotEmpty) {
+              debugPrint('evicted ${deletedUris.length} expired items from the trash');
+              removeEntries(deletedUris, includeTrash: true);
+            }
+          },
+          onError: (error) => debugPrint('failed to evict expired trash error=$error'),
+        ),
+      );
     }
 
     // fetch new & modified entries
     debugPrint('$runtimeType load ${stopwatch.elapsed} fetch new entries');
-    final iterator = StreamIterator<AvesEntry>(mediaStoreService.getEntries(knownDateByContentId, directory: directory));
+    final iterator = StreamIterator<AvesEntry>(mediaStoreService.getEntries(
+      knownDateByContentId,
+      directory: directory,
+      knownSizes: knownEntryByContentId.map((id, entry) => MapEntry(id, entry.sizeBytes)),
+    ));
     _entryLoadIterators.add(iterator);
     try {
       while (await iterator.moveNext()) {
@@ -374,27 +380,28 @@ class MediaStoreSource extends CollectionSource {
           entry.dispose();
           continue;
         }
-        entry.id = knownEntryByContentId[entry.contentId]?.id ?? localMediaDb.nextId;
+        final existing = knownEntryByContentId[entry.contentId];
+        entry.id = existing?.id ?? localMediaDb.nextId;
+        if (existing != null) refreshedIds.add(existing.id);
         newEntries.add(entry);
         setProgress(done: newEntries.length, total: 0);
       }
       if (_disposed) return;
       if (newEntries.isNotEmpty) {
         debugPrint('$runtimeType load ${stopwatch.elapsed} save ${newEntries.length} new entries');
-        await localMediaDb.insertEntries(newEntries);
+        await localMediaDb.insertEntries(newEntries, refreshedIds: refreshedIds);
         if (_disposed) return;
+        if (refreshedIds.isNotEmpty) {
+          for (final id in refreshedIds) {
+            final entry = getEntryById(id);
+            if (entry != null) EntryCache.evict(entry.uri);
+          }
+          await mediaFetchService.clearDecoders();
+          if (_disposed) return;
+        }
         await _discardDuplicateIndexes(newEntries);
         if (_disposed) return;
-        await Future.forEach(newEntries.where((v) => v.trashed), (entry) async {
-          final trashDetails = entry.trashDetails;
-          if (trashDetails != null) {
-            await localMediaDb.updateTrash(entry.id, trashDetails);
-          } else {
-            unawaited(reportService.recordError(Exception('Adding trashed entry but trash details are missing for entry=$entry')));
-          }
-        });
-        if (_disposed) return;
-        addEntries(newEntries);
+        addEntries(newEntries, useSavedDates: false);
         invalidateAlbumFilterSummary();
         updateDirectories();
       }
@@ -489,7 +496,8 @@ class MediaStoreSource extends CollectionSource {
 
     // fetch new entries
     final tempUris = <String>{};
-    final newEntries = <AvesEntry>{}, entriesToRefresh = <AvesEntry>{};
+    final newEntries = <AvesEntry>{};
+    final snapshots = <AvesEntry, AvesEntry>{};
     try {
       final existingDirectories = <String>{};
       final existingEntryByContentId = <int, AvesEntry>{};
@@ -510,16 +518,25 @@ class MediaStoreSource extends CollectionSource {
           sourceEntry?.dispose();
           return {};
         }
-        if (sourceEntry != null) {
+        final existingEntry = existingEntryByContentId[contentId];
+        if (sourceEntry == null) {
+          if (existingEntry != null) tempUris.add(uri);
+        } else {
           var isSourceEntryUsed = false;
-          final existingEntry = existingEntryByContentId[contentId];
-          // compare paths because some apps move files without updating their `last modified date`
-          if (existingEntry == null || (sourceEntry.dateModifiedMillis ?? 0) > (existingEntry.dateModifiedMillis ?? 0) || sourceEntry.path != existingEntry.path) {
+          // Editors may preserve timestamps even when replacing the contents.
+          if (existingEntry == null ||
+              sourceEntry.dateModifiedMillis != existingEntry.dateModifiedMillis ||
+              sourceEntry.path != existingEntry.path ||
+              sourceEntry.sizeBytes != existingEntry.sizeBytes ||
+              sourceEntry.width != existingEntry.width ||
+              sourceEntry.height != existingEntry.height ||
+              sourceEntry.sourceMimeType != existingEntry.sourceMimeType) {
             final newPath = sourceEntry.path;
             final volume = newPath != null ? androidFileUtils.getStorageVolume(newPath) : null;
             if (volume != null) {
               if (existingEntry != null) {
-                entriesToRefresh.add(existingEntry);
+                snapshots[existingEntry] = sourceEntry;
+                isSourceEntryUsed = true;
               } else if (_canAnalyze) {
                 // it can discover new entries only if it can analyze them
                 sourceEntry.id = localMediaDb.nextId;
@@ -544,7 +561,8 @@ class MediaStoreSource extends CollectionSource {
       await _refreshVaultEntries(
         changedUris: changedUris.where(vaults.isVaultEntryUri).toSet(),
         newEntries: newEntries,
-        entriesToRefresh: entriesToRefresh,
+        snapshots: snapshots,
+        retry: tempUris,
         existingDirectories: existingDirectories,
       );
       if (_disposed) return {};
@@ -563,8 +581,8 @@ class MediaStoreSource extends CollectionSource {
         if (_disposed) return {};
       }
 
-      if (entriesToRefresh.isNotEmpty) {
-        await refreshEntries(entriesToRefresh, EntryDataType.values.toSet());
+      if (snapshots.isNotEmpty) {
+        await refreshEntries(snapshots.keys.toSet(), const {.basic, .aspectRatio, .catalog, .address}, snapshots: snapshots);
         if (_disposed) return {};
       }
 
@@ -577,6 +595,9 @@ class MediaStoreSource extends CollectionSource {
 
       return tempUris;
     } finally {
+      for (final pair in snapshots.entries) {
+        if (!identical(pair.key, pair.value) && !pair.value.isDisposed) pair.value.dispose();
+      }
       for (final entry in newEntries) {
         if (!identical(getEntryById(entry.id), entry) && !entry.isDisposed) entry.dispose();
       }
@@ -642,7 +663,8 @@ class MediaStoreSource extends CollectionSource {
   Future<void> _refreshVaultEntries({
     required Set<String> changedUris,
     required Set<AvesEntry> newEntries,
-    required Set<AvesEntry> entriesToRefresh,
+    required Map<AvesEntry, AvesEntry> snapshots,
+    required Set<String> retry,
     required Set<String> existingDirectories,
   }) async {
     if (changedUris.isEmpty) return;
@@ -653,7 +675,13 @@ class MediaStoreSource extends CollectionSource {
     for (final uri in changedUris) {
       final existingEntry = existingEntryByUri[uri];
       if (existingEntry != null) {
-        entriesToRefresh.add(existingEntry);
+        final updated = await mediaFetchService.getEntry(uri, existingEntry.mimeType);
+        if (updated == null) {
+          retry.add(uri);
+          continue;
+        }
+        snapshots[existingEntry] = updated;
+        if (_disposed) return;
         final existingDirectory = existingEntry.directory;
         if (existingDirectory != null) {
           existingDirectories.add(existingDirectory);

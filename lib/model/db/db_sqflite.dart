@@ -7,6 +7,7 @@ import 'package:aves/model/db/db_sqflite_upgrade.dart';
 import 'package:aves/model/dynamic_albums.dart';
 import 'package:aves/model/duplicates/similar_fingerprint.dart';
 import 'package:aves/model/entry/entry.dart';
+import 'package:aves/model/entry/origins.dart';
 import 'package:aves/model/favourites.dart';
 import 'package:aves/model/filters/filters.dart';
 import 'package:aves/model/metadata/address.dart';
@@ -90,17 +91,8 @@ class SqfliteLocalMediaDb implements LocalMediaDb {
     const coverWhere = 'entryId = ?';
     ids.forEach((id) {
       final whereArgs = [id];
-      if (_dataTypes.contains(EntryDataType.basic)) {
-        batch.delete(entryTable, where: where, whereArgs: whereArgs);
-        batch.delete(similarFingerprintTable, where: where, whereArgs: whereArgs);
-      }
-      if (_dataTypes.contains(EntryDataType.catalog)) {
-        batch.delete(dateTakenTable, where: where, whereArgs: whereArgs);
-        batch.delete(metadataTable, where: where, whereArgs: whereArgs);
-      }
-      if (_dataTypes.contains(EntryDataType.address)) {
-        batch.delete(addressTable, where: where, whereArgs: whereArgs);
-      }
+      if (_dataTypes.contains(EntryDataType.basic)) batch.delete(entryTable, where: where, whereArgs: whereArgs);
+      _batchInvalidateDerived(batch, id, _dataTypes);
       if (_dataTypes.contains(EntryDataType.references)) {
         batch.delete(favouriteTable, where: where, whereArgs: whereArgs);
         batch.delete(coverTable, where: coverWhere, whereArgs: whereArgs);
@@ -206,7 +198,7 @@ class SqfliteLocalMediaDb implements LocalMediaDb {
   Future<Set<AvesEntry>> loadEntriesById(Set<int> ids) => _getByIds(ids, entryTable, AvesEntry.fromMap);
 
   @override
-  Future<void> insertEntries(Set<AvesEntry> entries) async {
+  Future<void> insertEntries(Set<AvesEntry> entries, {Set<int> refreshedIds = const {}}) async {
     if (entries.isEmpty) return;
     final stopwatch = Stopwatch()..start();
     // slice entries to avoid memory issues
@@ -214,7 +206,10 @@ class SqfliteLocalMediaDb implements LocalMediaDb {
     await Future.forEach(entries.slices(_entryInsertSliceMaxCount), (slice) async {
       debugPrint('$runtimeType saveEntries inserting slice of [${inserted + 1}, ${inserted + slice.length}] entries');
       final batch = _db.batch();
-      slice.forEach((entry) => _batchInsertEntry(batch, entry));
+      for (final entry in slice) {
+        _batchInsertEntry(batch, entry);
+        if (refreshedIds.contains(entry.id)) _batchInvalidateDerived(batch, entry.id, const {.basic, .catalog, .address});
+      }
       await batch.commit(noResult: true);
       inserted += slice.length;
     });
@@ -222,11 +217,23 @@ class SqfliteLocalMediaDb implements LocalMediaDb {
   }
 
   @override
-  Future<void> updateEntry(int id, AvesEntry entry) async {
+  Future<void> updateEntry(int id, AvesEntry entry, {Set<EntryDataType> invalidate = const {}, bool clearTrash = false}) async {
     final batch = _db.batch();
     batch.delete(entryTable, where: 'id = ?', whereArgs: [id]);
     _batchInsertEntry(batch, entry);
+    _batchInvalidateDerived(batch, id, invalidate);
+    if (clearTrash) batch.delete(trashTable, where: 'id = ?', whereArgs: [id]);
     await batch.commit(noResult: true);
+  }
+
+  // Refreshing an existing ID must never clear favourites, covers or playback progress.
+  void _batchInvalidateDerived(Batch batch, int id, Set<EntryDataType> invalidate) {
+    if (invalidate.contains(EntryDataType.basic)) batch.delete(similarFingerprintTable, where: 'id = ?', whereArgs: [id]);
+    if (invalidate.contains(EntryDataType.catalog)) {
+      batch.delete(dateTakenTable, where: 'id = ?', whereArgs: [id]);
+      batch.delete(metadataTable, where: 'id = ?', whereArgs: [id]);
+    }
+    if (invalidate.contains(EntryDataType.address)) batch.delete(addressTable, where: 'id = ?', whereArgs: [id]);
   }
 
   void _batchInsertEntry(Batch batch, AvesEntry entry) {
@@ -235,26 +242,33 @@ class SqfliteLocalMediaDb implements LocalMediaDb {
       entry.toDatabaseMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+    // A move or recovery must commit the retention date with the file URI.
+    if (entry.trashed) {
+      final details = entry.trashDetails;
+      if (details == null || details.id != entry.id) throw StateError('Missing bin details for entry ${entry.id}');
+      _batchInsertTrashDetails(batch, details);
+    }
   }
 
   @override
-  Future<Set<AvesEntry>> searchLiveEntries(String query, {int? limit}) async {
+  Future<Set<AvesEntry>> searchLiveEntries(String query, {int? limit, int offset = 0}) async {
     if (_hasSearchIndex && RegExp(r'[^%_]{3}').hasMatch(query)) {
       final pattern = '%$query%';
       final rows = await _db.rawQuery(
-        'SELECT * FROM $entryTable WHERE trashed = 0 AND id IN ('
+        'SELECT * FROM $entryTable WHERE trashed = 0 AND origin = ? AND id IN ('
         'SELECT rowid FROM entrySearch WHERE title LIKE ? UNION SELECT rowid FROM entrySearch WHERE path LIKE ?) '
-        'ORDER BY sourceDateTakenMillis DESC, id ASC LIMIT ?',
-        [pattern, pattern, limit ?? -1],
+        'ORDER BY sourceDateTakenMillis DESC, id ASC LIMIT ? OFFSET ?',
+        [EntryOrigins.mediaStoreContent, pattern, pattern, limit ?? -1, offset],
       );
       return rows.map(AvesEntry.fromMap).toSet();
     }
     final rows = await _db.query(
       entryTable,
-      where: '(title LIKE ? OR path LIKE ?) AND trashed = ?',
-      whereArgs: ['%$query%', '%$query%', 0],
+      where: '(title LIKE ? OR path LIKE ?) AND trashed = 0 AND origin = ?',
+      whereArgs: ['%$query%', '%$query%', EntryOrigins.mediaStoreContent],
       orderBy: 'sourceDateTakenMillis DESC, id ASC',
-      limit: limit,
+      limit: limit ?? -1,
+      offset: offset,
     );
     return rows.map(AvesEntry.fromMap).toSet();
   }
@@ -495,7 +509,11 @@ class SqfliteLocalMediaDb implements LocalMediaDb {
     final result = <TrashDetails>{};
     final cursor = await _db.queryCursor(trashTable, bufferSize: _queryCursorBufferSize);
     while (await cursor.moveNext()) {
-      result.add(TrashDetails.fromMap(cursor.current));
+      // Incomplete legacy rows must be rediscovered, not treated as already tracked.
+      final row = cursor.current;
+      if (row case {'path': String path, 'dateMillis': int date} when path.isNotEmpty && date > 0) {
+        result.add(TrashDetails.fromMap(row));
+      }
     }
     return result;
   }

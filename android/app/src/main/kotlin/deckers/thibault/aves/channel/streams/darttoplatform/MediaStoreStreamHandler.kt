@@ -9,11 +9,13 @@ import kotlinx.coroutines.launch
 class MediaStoreStreamHandler(private val context: Context, arguments: Any?) : BaseStreamHandler() {
     // knownEntries: map of contentId -> dateModifiedMillis
     private var knownEntries: Map<Long?, Long?>? = null
+    private var knownSizes: Map<Long, Long?> = emptyMap()
     private var directory: String? = null
 
     init {
         if (arguments is Map<*, *>) {
             knownEntries = (arguments["knownEntries"] as? Map<*, *>?)?.map { (it.key as Number?)?.toLong() to (it.value as Number?)?.toLong() }?.toMap()
+            knownSizes = (arguments["knownSizes"] as? Map<*, *>).orEmpty().entries.associate { (it.key as Number).toLong() to (it.value as Number?)?.toLong() }
             directory = arguments["directory"] as String?
         }
     }
@@ -25,7 +27,7 @@ class MediaStoreStreamHandler(private val context: Context, arguments: Any?) : B
     }
 
     private fun fetchAll() {
-        MediaStoreImageProvider().fetchAll(context, knownEntries ?: emptyMap(), directory) { success(it) }
+        MediaStoreImageProvider().fetchAll(context, knownEntries ?: emptyMap(), knownSizes, directory) { success(it) }
     }
 
     companion object {

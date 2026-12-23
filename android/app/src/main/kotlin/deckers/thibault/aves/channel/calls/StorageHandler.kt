@@ -127,7 +127,7 @@ class StorageHandler(private val context: Context) : MethodCallHandler {
 
 
     private fun getUntrackedTrashPaths(call: MethodCall, result: MethodChannel.Result) {
-        val knownPaths = call.argument<List<String>>("knownPaths")
+        val knownPaths = call.argument<List<String>>("knownPaths")?.toHashSet()
         if (knownPaths == null) {
             result.error("getUntrackedTrashPaths-args", "missing arguments", null)
             return
@@ -142,7 +142,7 @@ class StorageHandler(private val context: Context) : MethodCallHandler {
 
     private fun getUntrackedVaultPaths(call: MethodCall, result: MethodChannel.Result) {
         val vault = call.argument<String>("vault")
-        val knownPaths = call.argument<List<String>>("knownPaths")
+        val knownPaths = call.argument<List<String>>("knownPaths")?.toHashSet()
         if (vault == null || knownPaths == null) {
             result.error("getUntrackedVaultPaths-args", "missing arguments", null)
             return

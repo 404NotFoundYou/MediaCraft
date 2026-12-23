@@ -12,7 +12,6 @@ import java.nio.channels.Channels
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Paths
-import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 
 object FileUtils {
@@ -47,47 +46,48 @@ object FileUtils {
         }
     }
 
-    // move, replacing existing target file, if any
     fun move(sourceFile: File, targetFile: File) {
+        if (targetFile.exists()) throw IOException("Target already exists at $targetFile")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Files.move(
-                Paths.get(sourceFile.absolutePath),
-                Paths.get(targetFile.absolutePath),
-                StandardCopyOption.REPLACE_EXISTING,
-            )
-        } else {
-            if (targetFile.exists()) {
-                if (!targetFile.delete()) {
-                    throw IOException("failed to delete existing target file=$targetFile")
-                }
-            }
-            if (!sourceFile.renameTo(targetFile)) {
-                copy(sourceFile, targetFile)
-                if (!sourceFile.delete()) {
-                    if (!targetFile.delete()) {
-                        throw IOException("failed to delete target file=$targetFile")
-                    }
-                    throw IOException("failed to delete source file=$sourceFile")
-                }
+            Files.move(sourceFile.toPath(), targetFile.toPath())
+        } else if (!sourceFile.renameTo(targetFile)) {
+            copy(sourceFile, targetFile)
+            if (!sourceFile.delete()) {
+                if (!targetFile.delete()) throw IOException("failed to delete target file=$targetFile")
+                throw IOException("failed to delete source file=$sourceFile")
             }
         }
     }
 
     fun copy(sourceFile: File, targetFile: File) {
-        FileInputStream(sourceFile).use { inputStream ->
-            FileOutputStream(targetFile).use { outputStream ->
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    android.os.FileUtils.copy(inputStream, outputStream)
-                } else {
-                    // `FileChannel.transferFrom`/`FileChannel.transferTo` documentation:
-                    // "This method is potentially much more efficient than a simple loop that reads from the
-                    // source channel and writes to this channel. Many operating systems can transfer bytes
-                    // directly from the source channel into the filesystem cache without actually copying them."
-                    val inChannel = inputStream.getChannel()
-                    val outChannel = outputStream.getChannel()
-                    inChannel.transferTo(0, sourceFile.length(), outChannel)
+        val expected = sourceFile.length()
+        if (!targetFile.createNewFile()) throw IOException("Target already exists at $targetFile")
+        try {
+            FileInputStream(sourceFile).use { input ->
+                if (input.channel.size() != expected) throw PartialTransferException("Unreliable source length for $sourceFile")
+                FileOutputStream(targetFile).use { output ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        android.os.FileUtils.copy(input, output)
+                    } else {
+                        transferFully(expected) { position, remaining -> input.channel.transferTo(position, remaining, output.channel) }
+                    }
                 }
             }
+            if (targetFile.length() != expected || sourceFile.length() != expected) {
+                throw PartialTransferException("File size changed while copying $sourceFile to $targetFile")
+            }
+        } catch (ex: Exception) {
+            if (!targetFile.delete()) ex.addSuppressed(IOException("Could not remove unfinished file $targetFile"))
+            throw ex
+        }
+    }
+
+    internal fun transferFully(expected: Long, transfer: (Long, Long) -> Long) {
+        var offset = 0L
+        while (offset < expected) {
+            val written = transfer(offset, expected - offset)
+            if (written <= 0) throw PartialTransferException("Transferred only $offset of $expected bytes")
+            offset += written
         }
     }
 

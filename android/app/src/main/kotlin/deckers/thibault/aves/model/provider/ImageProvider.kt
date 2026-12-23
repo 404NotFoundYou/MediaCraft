@@ -493,6 +493,7 @@ abstract class ImageProvider {
                             val movedFieldMap = moveSingle(
                                 context = context,
                                 sourceFile = sourceFile,
+                                expectedSize = sourceFile?.length()?.takeIf { it > 0 } ?: entry.sizeBytes,
                                 sourceUri = sourceUri,
                                 targetDirPath = effectiveTargetDirPath,
                                 desiredName = desiredName ?: sourceFile?.name ?: sourceUri.lastPathSegment ?: createTimeStampFileName(),
@@ -531,6 +532,7 @@ abstract class ImageProvider {
     private suspend fun moveSingle(
         context: Context,
         sourceFile: File?,
+        expectedSize: Long?,
         sourceUri: Uri,
         targetDirPath: String,
         desiredName: String,
@@ -608,7 +610,6 @@ abstract class ImageProvider {
         val targetFile = File(targetDirPath, "$targetNameWithoutExtension$extension")
         if (sourceFile?.canonicalFile == targetFile.canonicalFile) return skippedFieldMap
 
-        val beforeMove = System.nanoTime()
         val replacing = nameConflictStrategy == NameConflictStrategy.REPLACE && targetFile.exists()
         val effectiveTargetPath = when (if (replacing) null else moveApi) {
             StorageApi.FILE -> {
@@ -648,7 +649,10 @@ abstract class ImageProvider {
                     write = { output ->
                         val input = StorageUtils.openInputStream(context, sourceUri)
                             ?: throw IOException("failed to open input stream for uri=$sourceUri")
-                        input.use { it.copyTo(output) }
+                        val copied = input.use { it.copyTo(output) }
+                        if (copied == 0L || (expectedSize != null && expectedSize > 0 && copied != expectedSize)) {
+                            throw IOException("Incomplete copy: $copied bytes, expected $expectedSize")
+                        }
                     },
                 )
 
@@ -659,16 +663,6 @@ abstract class ImageProvider {
                 targetPath
             }
         } ?: throw Exception("failed to get target path")
-
-        val afterMove = System.nanoTime()
-        var targetSizeBytes = 0L
-        try {
-            targetSizeBytes = getFileSize(effectiveTargetPath)
-        } catch (ex: Exception) {
-            Log.w(LOG_TAG, "failed to get file size for path=$effectiveTargetPath", ex)
-        }
-        val durationMillis = (afterMove - beforeMove) / 1_000_000
-        Log.d(LOG_TAG, "moved via $moveApi API ${targetSizeBytes}B in ${durationMillis}ms at ${targetSizeBytes / durationMillis}KB/s")
 
         return if (toBin) {
             hashMapOf(

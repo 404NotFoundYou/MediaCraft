@@ -33,7 +33,7 @@ class AnalysisService {
     }
   }
 
-  static Future<void> startService({required bool force, List<int>? entryIds}) async {
+  static Future<bool> startService({required bool force, List<int>? entryIds}) async {
     // from Android 13 (API 33), notifications are off by default,
     // so the user needs to grant the permission to see the service notification
     unawaited(Permission.notification.request());
@@ -44,8 +44,10 @@ class AnalysisService {
         'entryIds': entryIds,
         'force': force,
       });
+      return true;
     } on PlatformException catch (e, stack) {
       await reportService.recordError(e, stack);
+      return false;
     }
   }
 }
@@ -56,20 +58,25 @@ const _channel = AvesMethodChannel('deckers.thibault/aves/analysis_service_backg
 Future<void> _init() async {
   WidgetsFlutterBinding.ensureInitialized();
   EquatableConfig.stringify = true;
-  initPlatformServices();
-  await androidFileUtils.init();
-  await localMediaDb.init();
-  await device.init();
-  await mobileServices.init();
-  await settings.init(monitorPlatformSettings: false, shouldSanitize: false);
-  await reportService.init();
-  videoMetadataFetcher.init();
+  try {
+    initPlatformServices();
+    await androidFileUtils.init();
+    await localMediaDb.init();
+    await device.init();
+    await mobileServices.init();
+    await settings.init(monitorPlatformSettings: false, shouldSanitize: false);
+    await reportService.init();
+    videoMetadataFetcher.init();
+  } catch (error) {
+    await _channel.invokeMethod('stop', {'success': false});
+    rethrow;
+  }
 
   final analyzer = Analyzer();
   _channel.setMethodCallHandler((call) {
     switch (call.method) {
       case 'start':
-        analyzer.start(call.arguments);
+        unawaited(analyzer.start(call.arguments));
         return Future.value(true);
       case 'stop':
         analyzer.stop();
@@ -85,18 +92,11 @@ Future<void> _init() async {
   }
 }
 
-enum AnalyzerState { running, stopping, stopped }
-
 class Analyzer with WidgetsBindingObserver {
   late AppLocalizations _l10n;
-  final ValueNotifier<AnalyzerState> _serviceStateNotifier = ValueNotifier<AnalyzerState>(AnalyzerState.stopped);
   AnalysisController? _controller;
   Timer? _notificationUpdateTimer;
   final _source = MediaStoreSource();
-
-  AnalyzerState get serviceState => _serviceStateNotifier.value;
-
-  bool get isRunning => serviceState == AnalyzerState.running;
 
   SourceState get sourceState => _source.state;
 
@@ -111,8 +111,6 @@ class Analyzer with WidgetsBindingObserver {
         object: this,
       );
     }
-    _serviceStateNotifier.addListener(_onServiceStateChanged);
-    _source.stateNotifier.addListener(_onSourceStateChanged);
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -121,12 +119,10 @@ class Analyzer with WidgetsBindingObserver {
     if (kFlutterMemoryAllocationsEnabled) {
       LeakTracking.dispatchObjectDisposed(object: this);
     }
-    _stopUpdateTimer();
-    _controller?.dispose();
+    _notificationUpdateTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
-    _serviceStateNotifier.removeListener(_onServiceStateChanged);
-    _source.stateNotifier.removeListener(_onSourceStateChanged);
     _source.dispose();
+    _controller?.dispose();
   }
 
   @override
@@ -136,60 +132,35 @@ class Analyzer with WidgetsBindingObserver {
   }
 
   Future<void> start(Object? args) async {
-    List<int>? entryIds;
-    var force = false;
-    if (args is Map) {
-      entryIds = (args['entryIds'] as List?)?.cast<int>();
-      force = args['force'] ?? false;
-    }
-    await reportService.log('Analyzer start for ${entryIds?.length ?? 'all'} entries');
-    _controller?.dispose();
-    _controller = AnalysisController(
-      canStartService: false,
-      entryIds: entryIds,
-      force: force,
-    );
-
-    settings.systemLocalesFallback = await deviceService.getLocales();
-    _l10n = await AppLocalizations.delegate.load(settings.resolvedLocale);
-    _serviceStateNotifier.value = AnalyzerState.running;
-    await _source.init(scope: CollectionSource.fullScope, analysisController: _controller);
-
-    _notificationUpdateTimer = Timer.periodic(notificationUpdateInterval, (_) async {
-      if (!isRunning) return;
-      await _updateNotification();
-    });
-  }
-
-  Future<void> stop() async {
-    await reportService.log('Analyzer stop');
-    _serviceStateNotifier.value = AnalyzerState.stopped;
-  }
-
-  void _stopUpdateTimer() => _notificationUpdateTimer?.cancel();
-
-  Future<void> _onServiceStateChanged() async {
-    switch (serviceState) {
-      case .running:
-        break;
-      case .stopping:
-        await _stopPlatformService();
-        _serviceStateNotifier.value = AnalyzerState.stopped;
-      case .stopped:
-        _controller?.enableStopSignal();
-        _stopUpdateTimer();
+    var success = false;
+    try {
+      final entryIds = args is Map ? (args['entryIds'] as List?)?.cast<int>() : null;
+      await reportService.log('Analyzer start for ${entryIds?.length ?? 'all'} entries');
+      final controller = _controller = AnalysisController(
+        canStartService: false,
+        entryIds: entryIds,
+        force: args is Map && args['force'] == true,
+      );
+      settings.systemLocalesFallback = await deviceService.getLocales();
+      _l10n = await AppLocalizations.delegate.load(settings.resolvedLocale);
+      await _source.init(scope: CollectionSource.fullScope, analysisController: controller);
+      _notificationUpdateTimer = Timer.periodic(notificationUpdateInterval, (_) => _updateNotification());
+      await _source.waitUntilReady();
+      success = !controller.isStopping;
+    } catch (error, stack) {
+      await reportService.recordError(error, stack);
+    } finally {
+      _notificationUpdateTimer?.cancel();
+      await _channel.invokeMethod('stop', {'success': success});
     }
   }
 
-  void _onSourceStateChanged() {
-    if (_source.isReady || sourceState == SourceState.failed) {
-      _serviceStateNotifier.value = AnalyzerState.stopping;
-    }
+  void stop() {
+    _controller?.enableStopSignal();
+    _notificationUpdateTimer?.cancel();
   }
 
   Future<void> _updateNotification() async {
-    if (!isRunning) return;
-
     final title = sourceState.getName(_l10n);
     if (title == null) return;
 
@@ -201,14 +172,6 @@ class Analyzer with WidgetsBindingObserver {
         'title': title,
         'message': progressive ? '${progress.done}/${progress.total}' : null,
       });
-    } on PlatformException catch (e, stack) {
-      await reportService.recordError(e, stack);
-    }
-  }
-
-  Future<void> _stopPlatformService() async {
-    try {
-      await _channel.invokeMethod('stop');
     } on PlatformException catch (e, stack) {
       await reportService.recordError(e, stack);
     }

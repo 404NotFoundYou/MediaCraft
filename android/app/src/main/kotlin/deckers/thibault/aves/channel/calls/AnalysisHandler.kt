@@ -13,7 +13,6 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import deckers.thibault.aves.AnalysisWorker
-import deckers.thibault.aves.utils.FlutterUtils
 import deckers.thibault.aves.utils.LogUtils
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -21,7 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
+import java.util.UUID
 
 class AnalysisHandler<T>(private val activity: T, private val onAnalysisCompleted: () -> Unit) : MethodChannel.MethodCallHandler
         where T : ContextWrapper,
@@ -30,8 +29,8 @@ class AnalysisHandler<T>(private val activity: T, private val onAnalysisComplete
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
-            "registerCallback" -> ioScope.launch { Coresult.safe(call, result, ::registerCallback) }
-            "startAnalysis" -> Coresult.safe(call, result, ::startAnalysis)
+            "registerCallback" -> Coresult.safe(call, result, ::registerCallback)
+            "startAnalysis" -> ioScope.launch { Coresult.safe(call, result, ::startAnalysis) }
             else -> result.notImplemented()
         }
     }
@@ -68,43 +67,40 @@ class AnalysisHandler<T>(private val activity: T, private val onAnalysisComplete
             }
         }
 
-        // can be null or empty
-        val allEntryIds = call.argument<List<Int>>("entryIds")
-
-        // work `Data` cannot occupy more than 10240 bytes when serialized
-        // so we save the possibly long list of entry IDs to shared preferences
+        val manager = WorkManager.getInstance(activity)
+        val entryIds = call.argument<List<Int>>("entryIds")
+        // WorkManager limits Data to 10 KiB. Store large selections under the request's
+        // own key; KEEP can decline a new job while the previous one is starting.
+        val scope = if (entryIds == null) "" else "${AnalysisWorker.PREF_ENTRY_IDS_KEY}:${UUID.randomUUID()}"
         val preferences = activity.getSharedPreferences(AnalysisWorker.SHARED_PREFERENCES_KEY, Context.MODE_PRIVATE)
-        preferences.edit {
-            putStringSet(AnalysisWorker.PREF_ENTRY_IDS_KEY, allEntryIds?.map { it.toString() }?.toSet())
+        val work = OneTimeWorkRequestBuilder<AnalysisWorker>().setInputData(
+            workDataOf(AnalysisWorker.KEY_FORCE to force, AnalysisWorker.KEY_SCOPE to scope),
+        ).build()
+        val accepted = AnalysisQueue.enqueueIfIdle(
+            isBusy = { manager.getWorkInfosForUniqueWork(ANALYSIS_WORK_NAME).get().any { !it.state.isFinished } },
+        ) {
+            // No active or retryable job owns these leftovers from a cancellation or process death.
+            val editor = preferences.edit()
+            preferences.all.keys.filter { it.startsWith("${AnalysisWorker.PREF_ENTRY_IDS_KEY}:") }.forEach { editor.remove(it) }
+            if (entryIds != null) editor.putStringSet(scope, entryIds.map { it.toString() }.toSet())
+            check(editor.commit())
+            manager.enqueueUniqueWork(ANALYSIS_WORK_NAME, ExistingWorkPolicy.KEEP, work).result.get()
+            manager.getWorkInfoById(work.id).get() != null
         }
-
-        val workData = workDataOf(
-            AnalysisWorker.KEY_FORCE to force,
-        )
-
-        WorkManager.getInstance(activity).beginUniqueWork(
-            ANALYSIS_WORK_NAME,
-            ExistingWorkPolicy.KEEP,
-            OneTimeWorkRequestBuilder<AnalysisWorker>().apply { setInputData(workData) }.build(),
-        ).enqueue()
-
-        attachToActivity()
-        result.success(null)
+        if (accepted) result.success(null) else result.error("startAnalysis-busy", "An analysis is already in progress", null)
     }
 
     private var attached = false
+    private val completion = AnalysisCompletion()
 
     fun attachToActivity() {
         if (!attached) {
             attached = true
             WorkManager.getInstance(activity).getWorkInfosForUniqueWorkLiveData(ANALYSIS_WORK_NAME).observe(activity) { list ->
-                if (list.any { it.state == WorkInfo.State.SUCCEEDED }) {
-                    Log.i(LOG_TAG, "Analysis work succeeded for IDs=${list.map { it.id }}")
-                    runBlocking {
-                        FlutterUtils.runOnUiThread {
-                            onAnalysisCompleted()
-                        }
-                    }
+                val work = list.singleOrNull() ?: return@observe
+                if (completion.shouldNotify(work.id, work.state)) {
+                    Log.i(LOG_TAG, "Analysis work succeeded for ID=${work.id}")
+                    onAnalysisCompleted()
                 }
             }
         }
@@ -114,5 +110,21 @@ class AnalysisHandler<T>(private val activity: T, private val onAnalysisComplete
         private val LOG_TAG = LogUtils.createTag<AnalysisHandler<ComponentActivity>>()
         const val CHANNEL = "deckers.thibault/aves/analysis"
         private const val ANALYSIS_WORK_NAME = "analysis_work"
+    }
+}
+
+// Serialize admission across activity instances, including the gap before KEEP has committed.
+internal object AnalysisQueue {
+    @Synchronized
+    fun enqueueIfIdle(isBusy: () -> Boolean, enqueue: () -> Boolean): Boolean = !isBusy() && enqueue()
+}
+
+internal class AnalysisCompletion {
+    private var notified: UUID? = null
+
+    fun shouldNotify(id: UUID, state: WorkInfo.State): Boolean {
+        if (state != WorkInfo.State.SUCCEEDED || id == notified) return false
+        notified = id
+        return true
     }
 }

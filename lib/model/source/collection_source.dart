@@ -249,18 +249,15 @@ abstract class CollectionSource with SourceBase, AlbumMixin, CountryMixin, Place
 
   void _disposeAllEntries() => _disposeEntries((_, _) => true);
 
-  void addEntries(Set<AvesEntry> entries, {bool notify = true}) {
+  void addEntries(Set<AvesEntry> entries, {bool notify = true, bool useSavedDates = true}) {
     if (entries.isEmpty) return;
 
-    entries.where((entry) => !entry.isDated).forEach((entry) {
-      int? dateMillis;
-      int? timeZoneOffsetMinutes;
-      final v = _savedDates[entry.id];
-      if (v != null) {
-        (dateMillis, timeZoneOffsetMinutes) = v;
+    if (useSavedDates) {
+      for (final entry in entries.where((entry) => !entry.isDated)) {
+        final date = _savedDates[entry.id];
+        entry.setCatalogDate(date?.$1, date?.$2);
       }
-      entry.setCatalogDate(dateMillis, timeZoneOffsetMinutes);
-    });
+    }
 
     final newEntriesById = Map.fromEntries(entries.map((entry) => MapEntry(entry.id, entry)));
     final newIds = newEntriesById.keys.toSet();
@@ -346,10 +343,9 @@ abstract class CollectionSource with SourceBase, AlbumMixin, CountryMixin, Place
     if (persist) {
       await covers.moveEntry(entry);
       final id = entry.id;
-      await localMediaDb.updateEntry(id, entry);
+      await localMediaDb.updateEntry(id, entry, clearTrash: newFields[EntryFields.trashed] == false);
       await localMediaDb.updateCatalogMetadata(id, entry.catalogMetadata);
       await localMediaDb.updateAddress(id, entry.addressDetails);
-      await localMediaDb.updateTrash(id, entry.trashDetails);
     }
   }
 
@@ -417,11 +413,11 @@ abstract class CollectionSource with SourceBase, AlbumMixin, CountryMixin, Place
   }) async {
     if (movedOps.isEmpty) return {};
 
-    final targetPaths = movedOps.map((op) => op.newFields[EntryFields.path] as String?).toSet();
+    final targetPaths = moveType == MoveType.toBin ? <String>{} : movedOps.map((op) => op.newFields[EntryFields.path] as String?).nonNulls.where((path) => path.isNotEmpty).toSet();
     final replacedUris = <String>{};
     for (final entry in _entriesById.values) {
-      if (!entry.trashed && targetPaths.remove(entry.path)) replacedUris.add(entry.uri);
       if (targetPaths.isEmpty) break;
+      if (!entry.trashed && targetPaths.remove(entry.path)) replacedUris.add(entry.uri);
     }
     await removeEntries(replacedUris, includeTrash: false);
 
@@ -505,11 +501,15 @@ abstract class CollectionSource with SourceBase, AlbumMixin, CountryMixin, Place
     if (movedOps.isEmpty) return;
 
     final movedEntries = <AvesEntry>{};
+    final sourcesByUri = <String, AvesEntry>{};
+    for (final entry in todoEntries) {
+      sourcesByUri.putIfAbsent(entry.uri, () => entry);
+    }
     await Future.forEach<MoveOpEvent>(movedOps, (movedOp) async {
       final newFields = movedOp.newFields;
       if (newFields.isNotEmpty) {
         final sourceUri = movedOp.uri;
-        final entry = todoEntries.firstWhereOrNull((entry) => entry.uri == sourceUri);
+        final entry = sourcesByUri[sourceUri];
         if (entry != null) {
           movedEntries.add(entry);
           await _moveEntry(entry, newFields, persist: persist);
@@ -534,12 +534,12 @@ abstract class CollectionSource with SourceBase, AlbumMixin, CountryMixin, Place
 
   Future<Set<String>> refreshUris(Set<String> changedUris, {AnalysisController? analysisController});
 
-  Future<void> refreshEntries(Set<AvesEntry> entries, Set<EntryDataType> dataTypes) async {
+  Future<void> refreshEntries(Set<AvesEntry> entries, Set<EntryDataType> dataTypes, {Map<AvesEntry, AvesEntry> snapshots = const {}}) async {
     const background = false;
     const persist = true;
 
     await Future.forEach(entries, (entry) async {
-      await entry.refresh(background: background, persist: persist, dataTypes: dataTypes);
+      await entry.refresh(background: background, persist: persist, dataTypes: dataTypes, snapshot: snapshots[entry]);
     });
 
     if (dataTypes.contains(EntryDataType.aspectRatio)) {
@@ -596,14 +596,16 @@ abstract class CollectionSource with SourceBase, AlbumMixin, CountryMixin, Place
         switch (lifecycleState) {
           case .resumed:
           case .inactive:
-            await AnalysisService.startService(
+            startAnalysisService = await AnalysisService.startService(
               force: force,
               entryIds: entries?.map((entry) => entry.id).toList(),
             );
           default:
             unawaited(reportService.log('analysis service not started because app is in state=$lifecycleState'));
         }
-      } else {
+      }
+      // A busy worker did not accept this selection. Keep it in the foreground queue.
+      if (!startAnalysisService) {
         // explicit GC before cataloguing multiple items
         await deviceService.requestGarbageCollection();
         if (await catalogEntries(_analysisController, todoEntries)) {

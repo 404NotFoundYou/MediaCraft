@@ -31,11 +31,11 @@ abstract class LocalMediaDb {
 
   Future<Set<AvesEntry>> loadEntriesById(Set<int> ids);
 
-  Future<void> insertEntries(Set<AvesEntry> entries);
+  Future<void> insertEntries(Set<AvesEntry> entries, {Set<int> refreshedIds = const {}});
 
-  Future<void> updateEntry(int id, AvesEntry entry);
+  Future<void> updateEntry(int id, AvesEntry entry, {Set<EntryDataType> invalidate = const {}, bool clearTrash = false});
 
-  Future<Set<AvesEntry>> searchLiveEntries(String query, {int? limit});
+  Future<Set<AvesEntry>> searchLiveEntries(String query, {int? limit, int offset = 0});
 
   Future<Set<AvesEntry>> searchLiveDuplicates(int origin, Set<AvesEntry>? entries);
 

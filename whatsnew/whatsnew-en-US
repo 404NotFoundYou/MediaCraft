@@ -1,5 +1,5 @@
-In v0.6.15:
-- Fix crashes when scanning moved or unreadable files and reopening duplicate results.
-- Reduce memory use when viewing large reports and exporting JSON or CSV.
-- Fix background analysis, duplicate gallery indexes, and first-launch settings.
+In v0.6.16:
+- Protect files during copy and trash recovery, and keep private media out of system search suggestions.
+- Preserve favorites, covers, and playback progress after external edits.
+- Fix background analysis and duplicate history. Cancel scans during preparation and review the scope before rescanning.
 Full changelog available on GitHub

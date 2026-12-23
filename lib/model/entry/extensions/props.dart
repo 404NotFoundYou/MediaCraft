@@ -83,17 +83,14 @@ extension ExtraAvesEntryProps on AvesEntry {
 
   DateTime? get _trashDateLocal {
     final millis = trashDetails?.dateMillis;
-    return millis != null ? DateTime.fromMillisecondsSinceEpoch(millis, isUtc: false) : null;
+    if (millis == null || millis <= 0 || millis > DateTime.now().millisecondsSinceEpoch) return null;
+    return DateTime.fromMillisecondsSinceEpoch(millis);
   }
 
   bool get isExpiredTrash {
+    // An interrupted move is not proof that the retention period has elapsed.
     final date = _trashDateLocal;
-    if (date == null) {
-      // for trashed items which are for some reason missing trash details,
-      // consider them expired so they are cleaned automatically on launch
-      return true;
-    }
-    return date.add(TrashMixin.binKeepDuration).isBefore(DateTime.now());
+    return date != null && date.add(TrashMixin.binKeepDuration).isBefore(DateTime.now());
   }
 
   int? get trashDaysLeft {

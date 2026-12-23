@@ -7,6 +7,7 @@ import 'package:aves/widgets/duplicates/duplicate_frames.dart';
 
 import 'package:aves/model/entry/entry.dart';
 import 'package:aves/model/entry/extensions/props.dart';
+import 'package:aves/l10n/l10n.dart';
 import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/model/settings/settings.dart';
 import 'package:aves/model/source/collection_source.dart';
@@ -14,6 +15,7 @@ import 'package:aves/services/duplicate_service.dart';
 import 'package:aves/utils/file_utils.dart';
 import 'package:aves/widgets/collection/entry_set_action_delegate.dart';
 import 'package:aves/widgets/common/basic/scaffold.dart';
+import 'package:aves/widgets/common/extensions/build_context.dart';
 import 'package:aves/widgets/common/thumbnail/image.dart';
 import 'package:aves/widgets/duplicates/duplicate_selection.dart';
 import 'package:aves_model/aves_model.dart';
@@ -63,6 +65,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
   DuplicateScanResult? _result;
   Object? _scanError;
   bool _scanning = false;
+  bool _fromHistory = false;
   bool _submitting = false;
   bool _exporting = false;
   DuplicateSelection? _selection;
@@ -109,30 +112,34 @@ class _DuplicatePageState extends State<DuplicatePage> {
   }
 
   Future<void> _startScan() async {
-    if (_scanning || _submitting) return;
+    if (_scanning || _submitting || !widget.source.isReady) return;
     final scan = _mode == DuplicateScanMode.exact ? widget.service.scan(_scanEntries, onlyNew: _filters.onlyNew) : widget.service.scanSimilar(_scanEntries, onlyNew: _filters.onlyNew);
     await _listen(scan);
   }
 
   Future<void> _openJob(Map job) async {
     _mode = job['mode'] == 'scan' ? DuplicateScanMode.exact : DuplicateScanMode.similar;
-    await _listen(widget.service.watch(job['id'] as String));
+    await _listen(widget.service.watch(job['id'] as String), fromHistory: true);
   }
 
-  Future<void> _listen(Stream<DuplicateScanEvent> scan) async {
+  Future<void> _listen(Stream<DuplicateScanEvent> scan, {bool fromHistory = false}) async {
     final generation = ++_generation;
     await _scanSubscription?.cancel();
     if (!mounted || generation != _generation) return;
     setState(() {
       _scanning = true;
+      _fromHistory = fromHistory;
       _scanError = null;
       _progress = null;
       _result = null;
       _selection = null;
     });
-    _scanSubscription = scan.listen(
+    _scanSubscription = scan.asyncMap((event) async {
+      if (event is DuplicateScanCompleted) await widget.source.waitUntilReady();
+      return event;
+    }).listen(
       (event) {
-        if (!mounted) return;
+        if (!mounted || generation != _generation) return;
         switch (event) {
           case DuplicateScanProgress():
             setState(() => _progress = event);
@@ -145,14 +152,14 @@ class _DuplicatePageState extends State<DuplicatePage> {
         }
       },
       onError: (Object error, StackTrace stackTrace) {
-        if (!mounted) return;
+        if (!mounted || generation != _generation) return;
         setState(() {
           _scanning = false;
           _scanError = error;
         });
       },
       onDone: () {
-        if (mounted && _scanning) setState(() => _scanning = false);
+        if (mounted && generation == _generation && _scanning) setState(() => _scanning = false);
       },
     );
   }
@@ -161,7 +168,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
     try {
       await widget.service.cancel();
     } catch (error) {
-      if (mounted) await _showOperationError('取消失败', '$error');
+      if (mounted) await _showOperationError(context.l10n.duplicateCancelFailed, _errorMessage(error));
     }
   }
 
@@ -181,11 +188,11 @@ class _DuplicatePageState extends State<DuplicatePage> {
         final chosen = await showDialog<Map>(
           context: context,
           builder: (context) => SimpleDialog(
-            title: const Text('最近五次扫描'),
+            title: Text(context.l10n.duplicateRecent),
             children: [
-              if (jobs.isEmpty) const ListTile(title: Text('暂无扫描记录')),
+              if (jobs.isEmpty) ListTile(title: Text(context.l10n.duplicateNoHistory)),
               for (final job in jobs)
-                SimpleDialogOption(onPressed: () => Navigator.pop(context, job), child: Text('${job['mode'] == 'scan' ? '完全重复' : '视觉相似'} · ${DateTime.fromMillisecondsSinceEpoch(job['created'] as int).toString().split('.').first}')),
+                SimpleDialogOption(onPressed: () => Navigator.pop(context, job), child: Text('${job['mode'] == 'scan' ? context.l10n.duplicateExact : context.l10n.duplicateSimilar} · ${DateTime.fromMillisecondsSinceEpoch(job['created'] as int).toString().split('.').first}')),
             ],
           ),
         );
@@ -212,7 +219,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
           await writeDuplicateReport(file, report, csv: action == 'csv');
           if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
           final saved = await storageService.copyFile(basename: 'MediaCraft-${DateTime.now().millisecondsSinceEpoch}', mimeType: action == 'csv' ? 'text/csv' : 'application/json', sourceUri: file.uri.toString());
-          if (mounted && saved != null) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(saved ? '已导出扫描报告' : '导出失败')));
+          if (mounted && saved != null) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(saved ? context.l10n.duplicateExported : context.l10n.duplicateExportFailed)));
         } finally {
           if (mounted) setState(() => _exporting = false);
           await directory?.delete(recursive: true);
@@ -225,7 +232,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
           final selected = await showDialog<String>(
             context: context,
             builder: (context) => SimpleDialog(
-              title: const Text('优先保留目录'),
+              title: Text(context.l10n.duplicatePreferredDirectory),
               children: [for (final path in folders) SimpleDialogOption(onPressed: () => Navigator.pop(context, path), child: Text(path))],
             ),
           );
@@ -240,7 +247,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
         });
       }
     } catch (error) {
-      if (mounted) await _showOperationError('操作未完成', '$error');
+      if (mounted) await _showOperationError(context.l10n.duplicateOperationFailed, _errorMessage(error));
     }
   }
 
@@ -271,10 +278,10 @@ class _DuplicatePageState extends State<DuplicatePage> {
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('请先启用回收站'),
-          content: const Text('重复项清理只会将文件移入回收站，不执行永久删除。请在“设置 > 隐私 > 使用回收站”中启用后重试。'),
+          title: Text(context.l10n.duplicateEnableBin),
+          content: Text(context.l10n.duplicateBinExplanation),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: const Text('知道了')),
+            TextButton(onPressed: () => Navigator.pop(context), child: Text(context.l10n.duplicateGotIt)),
           ],
         ),
       );
@@ -295,7 +302,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
     };
     final initialStateIssue = _validateCurrentEntries(involvedIds, expectedMembers);
     if (initialStateIssue != null) {
-      await _showOperationError('扫描结果已变化', initialStateIssue);
+      await _showOperationError(context.l10n.duplicateResultsChanged, initialStateIssue);
       return;
     }
     final selectedEntriesSnapshot = selectionSnapshot.selectedIds.map((id) => widget.source.getEntryById(id)!).toSet();
@@ -305,19 +312,22 @@ class _DuplicatePageState extends State<DuplicatePage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('确认清理重复项'),
+        title: Text(context.l10n.duplicateConfirm),
         content: Text(
-          '将把 ${selectedEntriesSnapshot.length} 个${_mode == DuplicateScanMode.exact ? '完全重复文件' : '相似媒体'}（${formatFileSize(settings.avesLocale, selectedBytesSnapshot)}）移入回收站。'
-          '\n每组至少保留一份。实际处理结果以操作报告为准；取消确认不会处理文件，清理后可从回收站尝试恢复。',
+          context.l10n.duplicateConfirmDetails(
+            _mode == DuplicateScanMode.exact ? context.l10n.duplicateExactFiles : context.l10n.duplicateSimilarFiles,
+            selectedEntriesSnapshot.length,
+            formatFileSize(settings.avesLocale, selectedBytesSnapshot),
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
+            child: Text(context.l10n.cancelTooltip),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('复核并继续'),
+            child: Text(context.l10n.duplicateContinue),
           ),
         ],
       ),
@@ -338,11 +348,20 @@ class _DuplicatePageState extends State<DuplicatePage> {
         ),
       );
     } catch (error) {
-      if (mounted) await _showOperationError('清理未完成', '复核或系统操作失败：$error');
+      if (mounted) await _showOperationError(context.l10n.duplicateCleanupFailed, context.l10n.duplicateCleanupError(_errorMessage(error)));
     } finally {
       if (mounted) setState(() => _submitting = false);
     }
-    if (operationFinished && mounted) await _startScan();
+    if (!operationFinished || !mounted) return;
+    // History records do not contain the original album, scope or filters.
+    if (_fromHistory) {
+      setState(() {
+        _result = null;
+        _selection = null;
+      });
+    } else {
+      await _startScan();
+    }
   }
 
   Future<bool> _verifyBeforeMove({
@@ -353,24 +372,25 @@ class _DuplicatePageState extends State<DuplicatePage> {
   }) async {
     final stateIssue = _validateCurrentEntries(involvedIds, expectedMembers);
     if (stateIssue != null) {
-      if (mounted) await _showOperationError('扫描结果已变化', stateIssue);
+      if (mounted) await _showOperationError(context.l10n.duplicateResultsChanged, stateIssue);
       return false;
     }
 
-    final verificationIssues = <DuplicateIssue>[];
+    final l10n = context.l10n;
+    final verificationIssues = <String>[];
     for (final group in result.groups) {
       final selectedIds = selection.selected[group.id] ?? const <int>{};
       if (selectedIds.isEmpty) continue;
       final keeperId = selection.keepers[group.id];
       if (keeperId == null || selectedIds.contains(keeperId)) {
-        verificationIssues.add(DuplicateIssue(entryId: -1, uri: '', code: 'invalid-selection', message: '分组 ${group.id} 没有有效的保留项'));
+        verificationIssues.add(l10n.duplicateNoKeeper(group.id));
         continue;
       }
       final membersById = {for (final member in group.members) member.entryId: member};
       final keeperMember = membersById[keeperId];
       final deleteMembers = selectedIds.map((id) => membersById[id]).whereType<DuplicateMember>().toList(growable: false);
       if (keeperMember == null || deleteMembers.length != selectedIds.length) {
-        verificationIssues.add(DuplicateIssue(entryId: keeperId, uri: '', code: 'selection-changed', message: '分组 ${group.id} 的保留项或待处理项已变化'));
+        verificationIssues.add(l10n.duplicateSelectionChanged(group.id));
         continue;
       }
       final verification = _mode == DuplicateScanMode.exact
@@ -378,20 +398,20 @@ class _DuplicatePageState extends State<DuplicatePage> {
           : await widget.service.verifySimilarSelection(group: group, keeper: keeperMember, deleteMembers: deleteMembers);
       if (!verification.valid) {
         if (verification.issues.isEmpty) {
-          verificationIssues.add(DuplicateIssue(entryId: -1, uri: '', code: 'verification-failed', message: '分组 ${group.id} 未通过最终字节复核'));
+          verificationIssues.add(l10n.duplicateFailedGroup(group.id));
         } else {
-          verificationIssues.addAll(verification.issues);
+          verificationIssues.addAll(verification.issues.map((issue) => _issueMessage(l10n, issue)));
         }
       }
     }
     if (verificationIssues.isNotEmpty) {
-      if (mounted) await _showOperationError('复核未通过', verificationIssues.map((issue) => issue.message).join('\n'));
+      if (mounted) await _showOperationError(context.l10n.duplicateVerificationFailed, verificationIssues.join('\n'));
       return false;
     }
     if (!mounted) return false;
     final finalStateIssue = _validateCurrentEntries(involvedIds, expectedMembers);
     if (finalStateIssue != null) {
-      await _showOperationError('扫描结果已变化', finalStateIssue);
+      await _showOperationError(context.l10n.duplicateResultsChanged, finalStateIssue);
       return false;
     }
     return true;
@@ -401,8 +421,8 @@ class _DuplicatePageState extends State<DuplicatePage> {
     for (final id in entryIds) {
       final expected = expectedMembers[id];
       final current = widget.source.getEntryById(id);
-      if (expected == null || current == null) return '媒体 $id 已不在本次扫描结果中，请重新扫描。';
-      if (!widget.source.visibleEntries.contains(current)) return '媒体已隐藏或不再可访问，请重新扫描。';
+      if (expected == null || current == null) return context.l10n.duplicateMissing(id.toString());
+      if (!widget.source.visibleEntries.contains(current)) return context.l10n.duplicateHidden;
       if (_mode == DuplicateScanMode.similar &&
           (current.width != expected.width ||
               current.height != expected.height ||
@@ -411,14 +431,32 @@ class _DuplicatePageState extends State<DuplicatePage> {
               current.pageId != expected.pageId ||
               current.mimeType != expected.mimeType ||
               ((current.durationMillis ?? 0) > 0 && current.durationMillis != expected.durationMillis))) {
-        return '媒体的画面信息已变化，请重新扫描。';
+        return context.l10n.duplicateVisualChanged;
       }
-      if (current.trashed) return '媒体 ${current.uri} 已进入回收站，请重新扫描。';
-      if (current.uri != expected.uri) return '媒体 $id 的位置已经变化，请重新扫描。';
-      if (current.sizeBytes != expected.sizeBytes) return '媒体 ${current.uri} 的大小已经变化，请重新扫描。';
-      if (current.dateModifiedMillis != expected.dateModifiedMillis) return '媒体 ${current.uri} 的修改时间已经变化，请重新扫描。';
+      if (current.trashed) return context.l10n.duplicateTrashed(current.uri);
+      if (current.uri != expected.uri) return context.l10n.duplicateMoved(id.toString());
+      if (current.sizeBytes != expected.sizeBytes) return context.l10n.duplicateResized(current.uri);
+      if (current.dateModifiedMillis != expected.dateModifiedMillis) return context.l10n.duplicateModified(current.uri);
     }
     return null;
+  }
+
+  String _errorMessage(Object error) {
+    final l10n = context.l10n;
+    if (error is PlatformException && error.code == 'report-too-large') return l10n.duplicateTooLarge;
+    if (l10n.localeName.startsWith('zh')) return error is PlatformException ? error.message ?? error.code : error.toString();
+    return l10n.duplicateTryAgain;
+  }
+
+  String _issueMessage(AppLocalizations l10n, DuplicateIssue issue) {
+    if (l10n.localeName.startsWith('zh')) return issue.message;
+    return switch (issue.code) {
+      'invalid-size' => l10n.duplicateInvalidSize,
+      'duplicate-input' => l10n.duplicateSameInput,
+      'invalid-selection' => l10n.duplicateInvalidSelection,
+      'read-failed' || 'similar-read-failed' || 'verify-read-failed' => l10n.duplicateReadFailed,
+      _ => l10n.duplicateChanged,
+    };
   }
 
   Future<void> _showOperationError(String title, String message) => showDialog<void>(
@@ -426,29 +464,41 @@ class _DuplicatePageState extends State<DuplicatePage> {
     builder: (context) => AlertDialog(
       title: Text(title),
       content: SingleChildScrollView(child: Text(message)),
-      actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('知道了'))],
+      actions: [TextButton(onPressed: () => Navigator.pop(context), child: Text(context.l10n.duplicateGotIt))],
     ),
   );
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: widget.source.stateNotifier,
+    builder: (context, state, _) {
+      if (state == SourceState.ready) return _buildPage();
+      final failed = state == SourceState.failed;
+      return AvesScaffold(
+        appBar: AppBar(title: Text(context.l10n.duplicateTitle)),
+        body: _Message(icon: failed ? Icons.error_outline : Icons.photo_library_outlined, text: failed ? context.l10n.collectionLoadFailure : context.l10n.sourceStateLoading),
+      );
+    },
+  );
+
+  Widget _buildPage() {
     final showActions = !_scanning && _scanError == null && _result?.cancelled == false && _result!.groups.isNotEmpty;
     final selectedEntries = showActions ? _selectedEntries : const <AvesEntry>{};
     final selectedSize = showActions ? formatFileSize(settings.avesLocale, selectedEntries.fold(0, (sum, entry) => sum + (entry.sizeBytes ?? 0))) : '';
     return AvesScaffold(
       appBar: AppBar(
-        title: const Text('重复媒体清理'),
+        title: Text(context.l10n.duplicateTitle),
         actions: [
-          IconButton(tooltip: '筛选扫描范围', onPressed: _scanning || _submitting || _exporting ? null : () => _menu('filters'), icon: const Icon(Icons.filter_alt_outlined)),
+          IconButton(tooltip: context.l10n.duplicateFilter, onPressed: _scanning || _submitting || _exporting ? null : () => _menu('filters'), icon: const Icon(Icons.filter_alt_outlined)),
           PopupMenuButton<String>(
             enabled: !_scanning && !_submitting && !_exporting,
-            tooltip: '扫描记录与选项',
+            tooltip: context.l10n.duplicateOptions,
             onSelected: _menu,
             itemBuilder: (_) => [
-              const PopupMenuItem(value: 'history', child: Text('扫描历史')),
-              if (_result?.cancelled == false) ...[const PopupMenuItem(value: 'json', child: Text('导出 JSON')), const PopupMenuItem(value: 'csv', child: Text('导出 CSV'))],
+              PopupMenuItem(value: 'history', child: Text(context.l10n.duplicateHistory)),
+              if (_result?.cancelled == false) ...[PopupMenuItem(value: 'json', child: Text(context.l10n.duplicateExportJson)), PopupMenuItem(value: 'csv', child: Text(context.l10n.duplicateExportCsv))],
               if (showActions)
-                for (final policy in DuplicateKeeper.values) PopupMenuItem(value: policy.name, child: Text('保留策略 · ${policy.label}')),
+                for (final policy in DuplicateKeeper.values) PopupMenuItem(value: policy.name, child: Text(context.l10n.duplicatePolicy(policy.label(context.l10n)))),
             ],
           ),
         ],
@@ -477,7 +527,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
                         spacing: 12,
                         runSpacing: 4,
                         children: [
-                          Text('已选 ${selectedEntries.length} 项', style: Theme.of(context).textTheme.bodySmall),
+                          Text(context.l10n.duplicateSelected(selectedEntries.length), style: Theme.of(context).textTheme.bodySmall),
                           Text(selectedSize, style: Theme.of(context).textTheme.titleSmall),
                         ],
                       ),
@@ -489,7 +539,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                         ),
                         icon: _submitting ? const SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.delete_outline),
-                        label: Text('复核 ${selectedEntries.length} 项·$selectedSize', maxLines: 2, overflow: .ellipsis),
+                        label: Text(context.l10n.duplicateReview(selectedEntries.length, selectedSize), maxLines: 2, overflow: .ellipsis),
                       ),
                     ],
                   ),
@@ -518,24 +568,24 @@ class _DuplicatePageState extends State<DuplicatePage> {
     );
     Widget withControls(Widget content) => ListView(children: [controls, content]);
     if (_scanError case final error?) {
-      final message = error is PlatformException ? error.message ?? error.code : error.toString();
-      return withControls(_Message(icon: Icons.error_outline, text: '扫描失败：$message'));
+      return withControls(_Message(icon: Icons.error_outline, text: context.l10n.duplicateScanFailed(_errorMessage(error))));
     }
-    if (_scanning) return withControls(_Message(icon: Icons.fact_check_outlined, text: _mode == DuplicateScanMode.exact ? '正在核对文件内容。你可以随时取消，扫描本身不会删除文件。' : '正在分析图片和视频指纹。你可以随时取消，扫描本身不会删除文件。'));
+    if (_scanning) return withControls(_Message(icon: Icons.fact_check_outlined, text: _mode == DuplicateScanMode.exact ? context.l10n.duplicateScanningExact : context.l10n.duplicateScanningSimilar));
     final result = _result;
     if (result == null) {
+      if (_fromHistory) return withControls(_Message(icon: Icons.filter_alt_outlined, text: context.l10n.duplicateConfirmScope));
       return withControls(
         _Message(
           icon: Icons.content_copy,
-          text: _mode == DuplicateScanMode.exact ? '相同的内容，留下一份就好。\n\n扫描后逐组复核，每组默认保留首份，待清理项由你手动勾选。只有最终复核通过后才会移入回收站。' : '画面高度相似的媒体会归入候选组。\n\n相似结果需要逐组复核，待清理项由你手动勾选。只有最终复核通过后才会移入回收站。',
+          text: _mode == DuplicateScanMode.exact ? context.l10n.duplicateExplainExact : context.l10n.duplicateExplainSimilar,
         ),
       );
     }
     if (result.cancelled) {
       return withControls(
-        const _Message(
+        _Message(
           icon: Icons.cancel_outlined,
-          text: '扫描已取消，没有处理任何文件。',
+          text: context.l10n.duplicateCancelled,
         ),
       );
     }
@@ -543,7 +593,7 @@ class _DuplicatePageState extends State<DuplicatePage> {
       return withControls(
         _Message(
           icon: Icons.check_circle_outline,
-          text: _mode == DuplicateScanMode.exact ? '未发现完全重复的照片或视频。' : '未发现相似的照片或视频。',
+          text: _mode == DuplicateScanMode.exact ? context.l10n.duplicateNoExact : context.l10n.duplicateNoSimilar,
         ),
       );
     }
@@ -554,9 +604,9 @@ class _DuplicatePageState extends State<DuplicatePage> {
         child: Column(
           crossAxisAlignment: .start,
           children: [
-            Text(_mode == DuplicateScanMode.exact ? '${result.groups.length} 组完全重复媒体' : '${result.groups.length} 组相似媒体', style: Theme.of(context).textTheme.titleLarge),
+            Text(_mode == DuplicateScanMode.exact ? context.l10n.duplicateExactGroups(result.groups.length) : context.l10n.duplicateSimilarGroups(result.groups.length), style: Theme.of(context).textTheme.titleLarge),
             const SizedBox(height: 8),
-            Text(_mode == DuplicateScanMode.exact ? '绿色行是保留项，右侧复选框是待清理项。保留项始终不会被勾选。' : '相似度用于辅助判断，绿色行是保留项，右侧复选框是待清理项。保留项始终不会被勾选。'),
+            Text(_mode == DuplicateScanMode.exact ? context.l10n.duplicateSelectExact : context.l10n.duplicateSelectSimilar),
           ],
         ),
       ),
@@ -564,14 +614,14 @@ class _DuplicatePageState extends State<DuplicatePage> {
         Card(
           child: ExpansionTile(
             leading: const Icon(Icons.warning_amber),
-            title: Text('${result.issues.length} 项读取问题'),
+            title: Text(context.l10n.duplicateIssueCount(result.issues.length)),
             children: [
               _reportRows(
                 context,
                 result.issues,
                 (issue) => ListTile(
                   dense: true,
-                  title: Text(issue.message),
+                  title: Text(_issueMessage(context.l10n, issue)),
                   subtitle: issue.uri.isEmpty ? null : Text(issue.uri),
                 ),
               ),
@@ -634,16 +684,16 @@ class _ScanControls extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = progress;
     final stageLabel = switch (p?.stage) {
-      'queued' => '等待后台扫描',
-      'similar-exact' => '排除字节完全相同的文件',
-      'similar-clips' => '补充片段采样帧',
-      'similar-grouping' => '比对媒体指纹',
-      'hashing' => '读取文件',
-      'verifying' => '核对内容',
-      'similar-fingerprinting' => '生成媒体指纹',
-      'similar-completed' => '相似分组完成',
-      'completed' => '扫描完成',
-      _ => '准备扫描',
+      'queued' => context.l10n.duplicateQueued,
+      'similar-exact' => context.l10n.duplicateExcludeExact,
+      'similar-clips' => context.l10n.duplicateSampling,
+      'similar-grouping' => context.l10n.duplicateGrouping,
+      'hashing' => context.l10n.duplicateReading,
+      'verifying' => context.l10n.duplicateVerifying,
+      'similar-fingerprinting' => context.l10n.duplicateFingerprinting,
+      'similar-completed' => context.l10n.duplicateGrouped,
+      'completed' => context.l10n.duplicateCompleted,
+      _ => context.l10n.duplicatePreparing,
     };
     final busy = scanning || submitting;
     return Padding(
@@ -655,21 +705,21 @@ class _ScanControls extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text('扫描范围', style: Theme.of(context).textTheme.titleMedium),
+              Text(context.l10n.duplicateScope, style: Theme.of(context).textTheme.titleMedium),
               const SizedBox(height: 8),
-              Text('仅扫描已授权、可访问的本机媒体。读取失败的项目会单独列出。', style: Theme.of(context).textTheme.bodySmall),
+              Text(context.l10n.duplicateScopeDescription, style: Theme.of(context).textTheme.bodySmall),
               const SizedBox(height: 12),
               SegmentedButton<DuplicateScanMode>(
-                segments: const [
+                segments: [
                   ButtonSegment(
                     value: DuplicateScanMode.exact,
-                    label: Text('完全重复'),
-                    icon: Icon(Icons.copy_outlined),
+                    label: Text(context.l10n.duplicateExact),
+                    icon: const Icon(Icons.copy_outlined),
                   ),
                   ButtonSegment(
                     value: DuplicateScanMode.similar,
-                    label: Text('视觉相似'),
-                    icon: Icon(Icons.auto_awesome_motion_outlined),
+                    label: Text(context.l10n.duplicateSimilar),
+                    icon: const Icon(Icons.auto_awesome_motion_outlined),
                   ),
                 ],
                 selected: {mode},
@@ -678,21 +728,21 @@ class _ScanControls extends StatelessWidget {
               ),
               const SizedBox(height: 10),
               SegmentedButton<DuplicateScanScope>(
-                segments: const [
+                segments: [
                   ButtonSegment(
                     value: DuplicateScanScope.all,
-                    label: Text('全部'),
-                    icon: Icon(Icons.perm_media_outlined),
+                    label: Text(context.l10n.duplicateAll),
+                    icon: const Icon(Icons.perm_media_outlined),
                   ),
                   ButtonSegment(
                     value: DuplicateScanScope.photos,
-                    label: Text('照片'),
-                    icon: Icon(Icons.photo_outlined),
+                    label: Text(context.l10n.duplicatePhotos),
+                    icon: const Icon(Icons.photo_outlined),
                   ),
                   ButtonSegment(
                     value: DuplicateScanScope.videos,
-                    label: Text('视频'),
-                    icon: Icon(Icons.videocam_outlined),
+                    label: Text(context.l10n.drawerCollectionVideos),
+                    icon: const Icon(Icons.videocam_outlined),
                   ),
                 ],
                 selected: {scope},
@@ -709,17 +759,17 @@ class _ScanControls extends StatelessWidget {
                   children: [
                     Expanded(
                       child: Text(
-                        p == null ? '准备扫描…' : (p.total == 0 ? '$stageLabel  ${p.processed}' : '$stageLabel  ${p.processed}/${p.total}'),
+                        p == null ? context.l10n.duplicatePreparingProgress : (p.total == 0 ? '$stageLabel  ${p.processed}' : '$stageLabel  ${p.processed}/${p.total}'),
                       ),
                     ),
-                    TextButton(onPressed: onCancel, child: const Text('取消')),
+                    TextButton(onPressed: onCancel, child: Text(context.l10n.cancelTooltip)),
                   ],
                 ),
               ] else
                 FilledButton.icon(
                   onPressed: submitting ? null : onScan,
                   icon: const Icon(Icons.search),
-                  label: const Text('开始扫描'),
+                  label: Text(context.l10n.duplicateStart),
                 ),
             ],
           ),
@@ -768,11 +818,11 @@ class _DuplicateGroupCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (entries.length < 2) {
-      return const Card(
+      return Card(
         child: ListTile(
-          leading: Icon(Icons.refresh),
-          title: Text('此组媒体已变化'),
-          subtitle: Text('部分文件已移走或不可访问，请重新扫描后再处理。'),
+          leading: const Icon(Icons.refresh),
+          title: Text(context.l10n.duplicateGroupChanged),
+          subtitle: Text(context.l10n.duplicateGroupInaccessible),
         ),
       );
     }
@@ -785,15 +835,15 @@ class _DuplicateGroupCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              similar ? '${group.highConfidence ? '高度相似' : '可能相似'}·${entries.length} 份' : '完全重复·${entries.length} 份',
+              context.l10n.duplicateGroupSize(similar ? (group.highConfidence ? context.l10n.duplicateHigh : context.l10n.duplicatePossible) : context.l10n.duplicateExact, entries.length),
               style: Theme.of(context).textTheme.titleMedium,
             ),
             Text(
-              similar ? _similarSummary(group) : '每份 ${formatFileSize(settings.avesLocale, group.sizeBytes)}，请保留一份并手动勾选其余项。',
+              similar ? _similarSummary(context, group) : context.l10n.duplicateFileSize(formatFileSize(settings.avesLocale, group.sizeBytes)),
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 8),
-            if (group.frames.values.any((frames) => frames.isNotEmpty)) TextButton.icon(onPressed: onFrames, icon: const Icon(Icons.movie_outlined), label: const Text('查看采样帧对照')),
+            if (group.frames.values.any((frames) => frames.isNotEmpty)) TextButton.icon(onPressed: onFrames, icon: const Icon(Icons.movie_outlined), label: Text(context.l10n.duplicateCompareFrames)),
             RadioGroup<int>(
               groupValue: keeperId,
               onChanged: (id) {
@@ -817,13 +867,13 @@ class _DuplicateGroupCard extends StatelessWidget {
     );
   }
 
-  String _similarSummary(DuplicateGroup group) {
-    if (group.fragment) return '检测到相似片段，可对照采样时间查看长短版本。此组仅供查看。';
-    final score = group.similarityScore == null ? '未知' : '${(group.similarityScore! * 100).round()}%';
+  String _similarSummary(BuildContext context, DuplicateGroup group) {
+    if (group.fragment) return context.l10n.duplicateFragment;
+    final score = group.similarityScore == null ? context.l10n.sectionUnknown : '${(group.similarityScore! * 100).round()}%';
     if (group.kind == 'video' && group.matchedFrames != null && group.totalFrames != null) {
-      return '$score 相似，${group.matchedFrames}/${group.totalFrames} 个采样帧匹配，请手动确认后处理。';
+      return context.l10n.duplicateVideoScore(score, group.matchedFrames!, group.totalFrames!);
     }
-    return '$score 相似，请手动确认后处理。';
+    return context.l10n.duplicateScore(score);
   }
 }
 
@@ -881,13 +931,13 @@ class _DuplicateEntryTile extends StatelessWidget {
                     contentPadding: EdgeInsets.zero,
                     value: entry.id,
                     enabled: enabled,
-                    title: Text('保留这一份', semanticsLabel: '保留 ${entry.bestTitle}'),
+                    title: Text(context.l10n.duplicateKeepCopy, semanticsLabel: context.l10n.duplicateKeep(entry.bestTitle ?? entry.uri)),
                   ),
                 ],
               ),
             ),
             Checkbox(
-              semanticLabel: '清理 ${entry.bestTitle}',
+              semanticLabel: context.l10n.duplicateRemove(entry.bestTitle ?? entry.uri),
               value: keeper ? false : selected,
               onChanged: keeper || !enabled ? null : (value) => onSelected(value ?? false),
             ),

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:aves/image_providers/thumbnail_provider.dart';
+import 'package:aves/l10n/l10n.dart';
 import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/model/entry/entry.dart';
 import 'package:aves/model/settings/settings.dart';
@@ -10,6 +11,7 @@ import 'package:aves/services/common/services.dart';
 import 'package:aves/services/duplicate_service.dart';
 import 'package:aves/services/media/media_fetch_service.dart';
 import 'package:aves/widgets/duplicates/duplicate_page.dart';
+import 'package:aves_model/aves_model.dart';
 import 'package:collection/collection.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -33,6 +35,88 @@ void main() {
     settings.enableBin = true;
   });
   tearDownAll(tearDownAllServices);
+
+  for (final historyFirst in [true, false]) {
+    testWidgets('历史与图库以任意顺序完成时都按就绪后的可见性展示报告：历史先返回=$historyFirst', (tester) async {
+      final fixture = _DuplicatePageFixture();
+      fixture.service.hasHistory = true;
+      if (historyFirst) {
+        fixture.source.state = SourceState.loading;
+        fixture.source.entries.clear();
+      }
+      await fixture.pump(tester, start: false, moveAction: (context, {required entries, required beforeMove}) => beforeMove());
+      if (historyFirst) {
+        expect(find.text('开始扫描'), findsNothing);
+        expect(find.textContaining('未发现'), findsNothing);
+        fixture.source.entries.addAll([fixture.keeperEntry, fixture.deleteEntry]);
+        fixture.source.state = SourceState.ready;
+        await tester.pumpAndSettle();
+      }
+      expect(find.text('1 组完全重复媒体'), findsOneWidget);
+      await fixture.selectDuplicate(tester);
+      await fixture.openReview(tester);
+      await tester.tap(find.text('复核并继续'));
+      await tester.pumpAndSettle();
+      expect(fixture.service.verificationCalls, 1);
+      expect(fixture.service.scanCalls, 0, reason: '历史缺少原相册筛选，不得自动扩大到整个图库');
+      expect(find.textContaining('请确认扫描范围'), findsOneWidget);
+      expect(find.byType(Checkbox), findsNothing);
+      await tester.tap(find.text('开始扫描'));
+      await tester.pumpAndSettle();
+      expect(fixture.service.scanCalls, 1);
+    });
+  }
+
+  testWidgets('图库加载失败不能将历史报告显示为空，也不能暴露曾经可见的文件', (tester) async {
+    final fixture = _DuplicatePageFixture();
+    fixture.service.hasHistory = true;
+    fixture.source.state = SourceState.loading;
+    await fixture.pump(tester, start: false, moveAction: (context, {required entries, required beforeMove}) async => false);
+    fixture.source.state = SourceState.failed;
+    await tester.pumpAndSettle();
+    expect(find.text('媒体加载失败，请重试。'), findsOneWidget);
+    expect(find.textContaining('未发现'), findsNothing);
+    expect(find.byType(Checkbox), findsNothing);
+  });
+
+  testWidgets('历史中的隐藏媒体不能在就绪后进入候选组', (tester) async {
+    final fixture = _DuplicatePageFixture();
+    fixture.service.hasHistory = true;
+    fixture.source.entries.remove(fixture.deleteEntry);
+    await fixture.pump(tester, start: false, moveAction: (context, {required entries, required beforeMove}) async => false);
+    expect(AppLocalizations.of(tester.element(find.byType(DuplicatePage)))!.settingsThumbnailShowFormat, '显示格式');
+    expect(find.text('未发现完全重复的照片或视频。'), findsOneWidget);
+    expect(find.byType(Checkbox), findsNothing);
+  });
+
+  testWidgets('英文清理确认、取消、报告错误和空结果均不显示中文', (tester) async {
+    final fixture = _DuplicatePageFixture();
+    await fixture.pump(tester, language: 'en', moveAction: (context, {required entries, required beforeMove}) => beforeMove());
+    final page = tester.element(find.byType(DuplicatePage));
+    expect(AppLocalizations.of(page)!.settingsThumbnailShowFormat, 'Show format');
+    await fixture.selectDuplicate(tester);
+    await tester.tap(find.textContaining('Review selection: 1'));
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm cleanup'), findsOneWidget);
+    expect(find.textContaining('At least one file per group'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(fixture.service.verificationCalls, 0);
+    fixture.service.scanError = PlatformException(code: 'report-too-large', message: '扫描报告过大');
+    await tester.ensureVisible(find.text('Start scan'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Start scan'));
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Choose a smaller scope'), findsOneWidget);
+    fixture.service.scanError = null;
+    fixture.service.result = const DuplicateScanResult(groups: [], issues: [], cancelled: false);
+    await tester.tap(find.text('Start scan'));
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pumpAndSettle();
+    expect(find.text('No identical photos or videos found.'), findsOneWidget);
+    expect(find.textContaining(RegExp(r'[一-龥]')), findsNothing);
+  });
 
   testWidgets('大量重复组按需加载，滚动后仍保留勾选及保留项', (tester) async {
     final fixture = _DuplicatePageFixture();
@@ -235,7 +319,7 @@ class _DuplicatePageFixture {
     members: [DuplicateMember.fromEntry(keeperEntry), DuplicateMember.fromEntry(deleteEntry)],
   );
 
-  Future<void> pump(WidgetTester tester, {required DuplicateMoveAction moveAction}) async {
+  Future<void> pump(WidgetTester tester, {required DuplicateMoveAction moveAction, bool start = true, String language = 'zh'}) async {
     await tester.pumpWidget(
       MultiProvider(
         providers: [
@@ -243,13 +327,18 @@ class _DuplicatePageFixture {
           Provider<CollectionSource>.value(value: source),
         ],
         child: MaterialApp(
-          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          locale: Locale(language),
+          supportedLocales: AppLocalizations.supportedLocales,
+          localizationsDelegates: const [...AppLocalizations.localizationsDelegates, ...GlobalMaterialLocalizations.delegates],
           home: DuplicatePage(source: source, service: service, moveAction: moveAction),
         ),
       ),
     );
-    await tester.tap(find.text('开始扫描'));
     await tester.pumpAndSettle();
+    if (start) {
+      await tester.tap(find.text(language == 'zh' ? '开始扫描' : 'Start scan'));
+      await tester.pumpAndSettle();
+    }
   }
 
   Future<void> selectDuplicate(WidgetTester tester) async {
@@ -267,7 +356,7 @@ class _DuplicatePageFixture {
   }
 }
 
-class _FakeCollectionSource extends Fake implements CollectionSource {
+class _FakeCollectionSource extends Fake with SourceBase implements CollectionSource {
   late Set<AvesEntry> entries;
   int entryLookups = 0;
 
@@ -301,8 +390,13 @@ class _FakeDuplicateService extends DuplicateService {
   int scanCalls = 0;
   int verificationCalls = 0;
 
+  bool hasHistory = false;
+
   @override
-  Future<List<Map>> history() async => [];
+  Future<List<Map>> history() async => [if (hasHistory) {'id': 'album-scan', 'mode': 'scan'}];
+
+  @override
+  Stream<DuplicateScanEvent> watch(String id) => Stream.value(DuplicateScanCompleted(result));
 
   @override
   Stream<DuplicateScanEvent> scan(Iterable<AvesEntry> entries, {bool onlyNew = false}) {

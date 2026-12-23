@@ -7,6 +7,14 @@ import org.junit.jupiter.api.Test
 
 class MediaStoreReconciliationTest {
     @Test
+    fun startupDetectsSameSecondEditsWithoutReloadingUnchangedRows() {
+        assertEquals(false, mediaRowChanged(1523, 42, 1000, 42))
+        assertEquals(true, mediaRowChanged(1523, 42, 1000, 123456))
+        assertEquals(true, mediaRowChanged(2000, 42, 1000, 42))
+        assertEquals(true, mediaRowChanged(null, 42, 1000, 42))
+    }
+
+    @Test
     fun incrementalChecksSkipEmptyInputAndBindOnlyRequestedIds() {
         val queriedBatches = mutableListOf<List<String>>()
         assertEquals(emptyList<Long>(), reconcileMediaRows(emptyList(), null) { _, _, _ -> error("Empty input must not query MediaStore") }.first)

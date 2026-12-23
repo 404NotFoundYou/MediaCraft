@@ -10,6 +10,8 @@ import 'package:aves/model/db/db_sqflite_schema.dart';
 import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/model/duplicates/similar_fingerprint.dart';
 import 'package:aves/model/entry/entry.dart';
+import 'package:aves/model/entry/origins.dart';
+import 'package:aves/model/metadata/trash.dart';
 import 'package:aves/services/common/services.dart';
 import 'package:aves/services/device_service.dart';
 import 'package:aves/services/duplicate_service.dart';
@@ -45,7 +47,7 @@ Future<void> databaseProbe(Directory dir) async {
         batch.insert('entry', {
           'id': i,
           'contentId': i % 19999,
-          'origin': 1,
+          'origin': EntryOrigins.mediaStoreContent,
           'uri': 'content://smoke/$i',
           'path': '/DCIM/相册/$i.jpg',
           'title': i == 117 ? 'a-mid-NAME-b' : 'file$i',
@@ -68,20 +70,25 @@ Future<void> databaseProbe(Directory dir) async {
   final indexes = await db.rawQuery('PRAGMA index_list(entry)');
   check(indexes.any((row) => row['name'] == 'entry_content_id_origin_trashed'), 'missing live media lookup index after upgrade');
   final duplicateWatch = Stopwatch()..start();
-  check((await media.searchLiveDuplicates(1, entries)).single.id == 20000, 'batched duplicate IDs');
+  check((await media.searchLiveDuplicates(EntryOrigins.mediaStoreContent, entries)).single.id == 20000, 'batched duplicate IDs');
   debugPrint('SCAN_QA DB 20000 rows batched duplicate lookup ${duplicateWatch.elapsedMilliseconds} ms');
-  check((await media.searchLiveDuplicates(1, {})).isEmpty, 'empty filter');
+  check((await media.searchLiveDuplicates(EntryOrigins.mediaStoreContent, {})).isEmpty, 'empty filter');
   // Keep the oldest live ID, even if a trashed or unrelated record shares its content ID.
   for (final id in [20001, 20002, 20003, 20004]) {
-    await db.insert('entry', {'id': id, 'contentId': 1, 'origin': id == 20004 ? 2 : 1, 'trashed': id == 20003 ? 1 : 0, 'uri': 'content://smoke/$id', 'sourceMimeType': 'image/jpeg'});
+    await db.insert('entry', {'id': id, 'contentId': 1, 'origin': id == 20004 ? EntryOrigins.vault : EntryOrigins.mediaStoreContent, 'trashed': id == 20003 ? 1 : 0, 'uri': 'content://smoke/$id', 'sourceMimeType': 'image/jpeg'});
   }
-  final duplicates = await media.searchLiveDuplicates(1, entries);
+  final duplicates = await media.searchLiveDuplicates(EntryOrigins.mediaStoreContent, entries);
   final redundant = duplicates.map((entry) => entry.id).toSet();
   check(redundant.length == 3 && redundant.containsAll({20000, 20001, 20002}), 'multi-row duplicate index');
   await media.removeIds(redundant);
-  check((await media.searchLiveDuplicates(1, null)).isEmpty, 'duplicate rows left after one pass');
+  check((await media.searchLiveDuplicates(EntryOrigins.mediaStoreContent, null)).isEmpty, 'duplicate rows left after one pass');
   check((await media.loadEntriesById({1, 20003, 20004})).length == 3, 'lost keeper, trash or unrelated origin');
   debugPrint('SCAN_QA PASS duplicate index cleanup preserves keeper, trash and other origins');
+  // Neither the indexed nor the short LIKE path may spend a suggestion slot on vault or bin files.
+  await db.execute("UPDATE entry SET title='a-mid-NAME-b', sourceDateTakenMillis=99999 WHERE id IN (20003,20004)");
+  for (final term in ['NA', 'id-Nam']) {
+    check((await media.searchLiveEntries(term)).single.id == 117, 'private search result for $term');
+  }
   final watch = Stopwatch()..start();
   for (var i = 0; i < 10; i++) {
     check((await media.searchLiveEntries('id-Nam', limit: 9)).single.id == 117, 'substring');
@@ -89,11 +96,63 @@ Future<void> databaseProbe(Directory dir) async {
   debugPrint('SCAN_QA DB 20000 rows 10 queries ${watch.elapsedMilliseconds} ms, SQLite ${await db.rawQuery('SELECT sqlite_version()')}, index ${await db.rawQuery("SELECT name FROM sqlite_master WHERE name='entrySearch'")}');
   await db.execute("UPDATE entry SET title='changed' WHERE id=117");
   check((await media.searchLiveEntries('id-Nam')).isEmpty, 'stale old search terms');
-  await db.execute("INSERT OR REPLACE INTO entry(id,title,uri,origin,sourceMimeType) VALUES(117,'new-term','content://smoke/117',1,'image/jpeg')");
+  await db.execute("INSERT OR REPLACE INTO entry(id,title,uri,origin,sourceMimeType) VALUES(117,'new-term','content://smoke/117',?,'image/jpeg')", [EntryOrigins.mediaStoreContent]);
   check((await media.searchLiveEntries('changed')).isEmpty && (await media.searchLiveEntries('w-ter')).single.id == 117, 'replacement');
   await db.execute('DELETE FROM entry WHERE id=117');
   check((await media.searchLiveEntries('w-ter')).isEmpty, 'deleted search terms');
   await db.close();
+  await _checkRetentionAndRefresh(path);
+}
+
+Future<void> _checkRetentionAndRefresh(String path) async {
+  final media = _SmokeDb(path);
+  await media.init();
+  var db = await openDatabase(path);
+  const id = 118;
+  final entry = (await media.loadEntriesById({id})).single;
+  const trashPath = '/bin/118.jpg';
+  final trashed = entry.copyWith(uri: Uri.file(trashPath).toString(), trashed: true)
+    ..contentId = null
+    ..trashDetails = TrashDetails(id: id, path: trashPath, dateMillis: DateTime.now().millisecondsSinceEpoch);
+  for (final table in ['entry', 'trash']) {
+    await db.execute("CREATE TRIGGER fail_move BEFORE INSERT ON $table WHEN NEW.id=$id BEGIN SELECT RAISE(ABORT,'interrupted move'); END");
+    try {
+      await media.updateEntry(id, trashed);
+      throw StateError('interrupted move committed');
+    } on DatabaseException catch (error) {
+      check(error.toString().contains('interrupted move'), 'unexpected transaction failure: $error');
+    }
+    await db.close();
+    await media.init();
+    db = await openDatabase(path);
+    await db.execute('DROP TRIGGER fail_move');
+    check((await media.loadEntriesById({id})).single.uri == entry.uri && (await media.loadAllTrashDetails()).isEmpty, 'partial bin move survived restart');
+  }
+  await media.updateEntry(id, trashed);
+  await db.close();
+  await media.init();
+  db = await openDatabase(path);
+  check((await media.loadEntriesById({id})).single.trashed && (await media.loadAllTrashDetails()).single == trashed.trashDetails, 'lost bin date on restart');
+  await media.updateEntry(id, entry, clearTrash: true);
+  await db.insert('trash', {'id': 20003, 'path': '/bin/legacy.jpg', 'dateMillis': null});
+  check((await media.loadAllTrashDetails()).isEmpty, 'restored or incomplete records must not supply a deletion date');
+  await db.insert('favourites', {'id': id});
+  await db.insert('covers', {'filter': 'album', 'entryId': id});
+  await db.insert('videoPlayback', {'id': id, 'resumeTimeMillis': 137});
+  await db.insert('metadata', {'id': id});
+  await db.insert('address', {'id': id});
+  final renamed = entry.copyWith(path: '/DCIM/renamed.jpg');
+  await media.updateEntry(id, renamed, invalidate: EntryDataType.values.toSet());
+  await db.close();
+  await media.init();
+  db = await openDatabase(path);
+  check((await media.loadEntriesById({id})).single.path == renamed.path, 'new path not persisted');
+  check((await db.query('favourites', where: 'id=$id')).isNotEmpty, 'refresh lost favourite');
+  check((await db.query('covers')).single['entryId'] == id, 'refresh lost cover');
+  check((await db.query('videoPlayback')).single['resumeTimeMillis'] == 137, 'refresh lost playback');
+  check((await db.query('metadata')).isEmpty && (await db.query('address')).isEmpty, 'stale derived data');
+  await db.close();
+  debugPrint('SCAN_QA PASS atomic bin writes, recovery, search privacy and refreshed user references after reopen');
 }
 
 Future<Map> waitJob(String id) async {
@@ -223,7 +282,7 @@ Future<void> movedAlbumProbe(Directory dir) async {
           'sourceMimeType': 'image/jpeg',
           'sizeBytes': 3,
           'dateModifiedMillis': file.lastModifiedSync().millisecondsSinceEpoch,
-          'origin': 1,
+          'origin': EntryOrigins.mediaStoreContent,
         }),
       );
     }

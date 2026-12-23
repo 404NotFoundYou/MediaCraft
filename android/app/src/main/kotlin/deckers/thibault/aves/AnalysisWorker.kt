@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.edit
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkInfo
@@ -41,17 +42,22 @@ import kotlinx.coroutines.withContext
 
 class AnalysisWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
     private val defaultScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val analysisFinished = CompletableDeferred<Unit>()
+    private val analysisFinished = CompletableDeferred<Boolean>()
     private var flutterEngine: FlutterEngine? = null
     private var backgroundChannel: MethodChannel? = null
 
     override suspend fun doWork(): Result {
         Log.i(LOG_TAG, "Start analysis worker $id")
         createNotificationChannel()
-        if (isStopped) return Result.success()
+        if (isStopped) throw CancellationException("Stopped before analysis")
+        val preferences = applicationContext.getSharedPreferences(SHARED_PREFERENCES_KEY, Context.MODE_PRIVATE)
+        // Jobs scheduled before the upgrade still refer to the legacy shared selection.
+        val scope = inputData.getString(KEY_SCOPE) ?: PREF_ENTRY_IDS_KEY
 
         var cancelled = false
         try {
+            val entryIds = if (scope.isEmpty()) null else preferences.getStringSet(scope, null)?.map { it.toInt() }
+            if (scope != PREF_ENTRY_IDS_KEY && scope.isNotEmpty() && entryIds == null) return Result.failure()
             setForeground(createForegroundInfo())
             withContext(Dispatchers.Main) {
                 FlutterUtils.initFlutterEngine(applicationContext, SHARED_PREFERENCES_KEY, PREF_CALLBACK_HANDLE_KEY) {
@@ -59,23 +65,22 @@ class AnalysisWorker(context: Context, parameters: WorkerParameters) : Coroutine
                 }
                 initChannels(applicationContext)
 
-                val preferences = applicationContext.getSharedPreferences(SHARED_PREFERENCES_KEY, Context.MODE_PRIVATE)
-                val entryIds = preferences.getStringSet(PREF_ENTRY_IDS_KEY, null)
                 backgroundChannel?.invokeMethod(
                     "start", hashMapOf(
-                        "entryIds" to entryIds?.map { Integer.parseUnsignedInt(it) },
+                        "entryIds" to entryIds,
                         "force" to inputData.getBoolean(KEY_FORCE, false),
                     )
                 )
             }
-            analysisFinished.await()
-            return Result.success()
+            return if (analysisFinished.await()) Result.success() else Result.failure()
         } catch (ex: CancellationException) {
             cancelled = true
             val reason = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) stopReason else WorkInfo.STOP_REASON_UNKNOWN
             Log.i(LOG_TAG, "Analysis worker $id cancelled with stopReason=$reason")
             throw ex
         } finally {
+            // A system stop may be rescheduled with the same input. Keep its scope for retry.
+            if (!cancelled && scope.isNotEmpty() && scope != PREF_ENTRY_IDS_KEY) preferences.edit { remove(scope) }
             defaultScope.cancel()
             withContext(NonCancellable + Dispatchers.Main) {
                 Log.i(LOG_TAG, "Clean analysis worker $id")
@@ -130,7 +135,7 @@ class AnalysisWorker(context: Context, parameters: WorkerParameters) : Coroutine
 
             "stop" -> {
                 result.success(null)
-                analysisFinished.complete(Unit)
+                analysisFinished.complete(call.argument<Boolean>("success") == true)
             }
 
             else -> result.notImplemented()
@@ -202,5 +207,6 @@ class AnalysisWorker(context: Context, parameters: WorkerParameters) : Coroutine
         const val NOTIFICATION_ID = 1
 
         const val KEY_FORCE = "force"
+        const val KEY_SCOPE = "scope"
     }
 }

@@ -36,7 +36,7 @@ class AvesEntry with AvesEntryBase {
   String? _path, _fileName, _extension, _sourceTitle;
   EntryDir? _directory;
   int? contentId;
-  final String sourceMimeType;
+  String sourceMimeType;
   int width, height, sourceRotationDegrees;
   int? dateAddedSecs, _dateModifiedMillis, sourceDateTakenMillis, _durationMillis;
   bool trashed;
@@ -458,6 +458,7 @@ class AvesEntry with AvesEntryBase {
 
     final oldMimeType = mimeType;
     final oldDateModifiedMillis = this.dateModifiedMillis;
+    final oldSize = (this.sizeBytes, this.width, this.height, this.sourceMimeType);
     final oldRotationDegrees = this.rotationDegrees;
     final oldIsFlipped = this.isFlipped;
 
@@ -470,6 +471,8 @@ class AvesEntry with AvesEntryBase {
     if (contentId is int) this.contentId = contentId;
 
     // source fields
+    final sourceMimeType = newFields[EntryFields.sourceMimeType];
+    if (sourceMimeType is String) this.sourceMimeType = sourceMimeType;
     final sourceTitle = newFields[EntryFields.title];
     if (sourceTitle is String) this.sourceTitle = sourceTitle;
     final sourceRotationDegrees = newFields[EntryFields.sourceRotationDegrees];
@@ -487,6 +490,8 @@ class AvesEntry with AvesEntryBase {
 
     final sizeBytes = newFields[EntryFields.sizeBytes];
     if (sizeBytes is int) this.sizeBytes = sizeBytes;
+    final dateAddedSecs = newFields[EntryFields.dateAddedSecs];
+    if (dateAddedSecs is int) this.dateAddedSecs = dateAddedSecs;
     final dateModifiedMillis = newFields[EntryFields.dateModifiedMillis];
     if (dateModifiedMillis is int) this.dateModifiedMillis = dateModifiedMillis;
     final rotationDegrees = newFields[EntryFields.rotationDegrees];
@@ -499,7 +504,7 @@ class AvesEntry with AvesEntryBase {
       if (catalogMetadata != null) await localMediaDb.saveCatalogMetadata({catalogMetadata!});
     }
 
-    await _onVisualFieldChanged(oldMimeType, oldDateModifiedMillis, oldRotationDegrees, oldIsFlipped);
+    await _onVisualFieldChanged(oldMimeType, oldDateModifiedMillis, oldRotationDegrees, oldIsFlipped, contentChanged: oldSize != (this.sizeBytes, this.width, this.height, this.sourceMimeType));
     if (!isDisposed) {
       metadataChangeNotifier.notify();
     }
@@ -509,19 +514,31 @@ class AvesEntry with AvesEntryBase {
     required bool background,
     required bool persist,
     required Set<EntryDataType> dataTypes,
+    AvesEntry? snapshot,
   }) async {
-    // clear derived fields
-    _bestDate = null;
-    _invalidateBestTitle();
-    _tags = null;
-
-    if (persist) {
-      await localMediaDb.removeIds({id}, dataTypes: dataTypes);
-    }
-
-    final updatedEntry = await mediaFetchService.getEntry(uri, mimeType);
-    if (updatedEntry != null) {
-      await applyNewFields(updatedEntry.toDatabaseMap(), persist: persist);
+    final updated = snapshot ?? await mediaFetchService.getEntry(uri, mimeType);
+    if (updated == null) return;
+    try {
+      // Some providers omit optional fields. Persist the same values applyNewFields will retain.
+      updated
+        ..path ??= path
+        ..contentId ??= contentId
+        ..sourceTitle ??= sourceTitle
+        ..sourceDateTakenMillis ??= sourceDateTakenMillis
+        ..dateAddedSecs ??= dateAddedSecs
+        ..dateModifiedMillis ??= dateModifiedMillis
+        ..durationMillis ??= durationMillis
+        ..sizeBytes ??= sizeBytes
+        ..id = id
+        ..origin = origin
+        ..trashed = trashed
+        ..trashDetails = trashDetails;
+      if (persist) await localMediaDb.updateEntry(id, updated, invalidate: dataTypes);
+      if (dataTypes.contains(EntryDataType.catalog)) catalogMetadata = null;
+      if (dataTypes.contains(EntryDataType.address)) addressDetails = null;
+      await applyNewFields(updated.toDatabaseMap(), persist: false);
+    } finally {
+      if (snapshot == null && !identical(updated, this)) updated.dispose();
     }
   }
 
@@ -546,11 +563,12 @@ class AvesEntry with AvesEntryBase {
     String oldMimeType,
     int? oldDateModifiedMillis,
     int oldRotationDegrees,
-    bool oldIsFlipped,
-  ) async {
+    bool oldIsFlipped, {
+    bool contentChanged = false,
+  }) async {
     assert(!isDisposed, 'entry used after being disposed, $this');
 
-    if ((!MimeTypes.refersToSameType(oldMimeType, mimeType) && !MimeTypes.isVideo(oldMimeType)) || oldDateModifiedMillis != dateModifiedMillis || oldRotationDegrees != rotationDegrees || oldIsFlipped != isFlipped) {
+    if (contentChanged || (!MimeTypes.refersToSameType(oldMimeType, mimeType) && !MimeTypes.isVideo(oldMimeType)) || oldDateModifiedMillis != dateModifiedMillis || oldRotationDegrees != rotationDegrees || oldIsFlipped != isFlipped) {
       EntryCache.evict(uri);
       await mediaFetchService.clearDecoders();
       if (!isDisposed) {

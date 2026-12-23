@@ -1,3 +1,5 @@
+import 'dart:ui';
+
 import 'package:aves/services/device_service.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
@@ -5,6 +7,9 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:test/fake.dart';
 
 class FakeDeviceService extends Fake implements DeviceService {
+  @override
+  Future<List<Locale>> getLocales() async => const [Locale('en')];
+
   @override
   Future<PackageInfo> getPackageInfo() => SynchronousFuture(
     PackageInfo(

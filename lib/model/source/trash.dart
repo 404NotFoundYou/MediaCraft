@@ -8,7 +8,6 @@ import 'package:aves/model/source/collection_source.dart';
 import 'package:aves/services/common/image_op_events.dart';
 import 'package:aves/services/common/services.dart';
 import 'package:aves/utils/android_file_utils.dart';
-import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
 mixin TrashMixin on SourceBase {
@@ -43,10 +42,15 @@ mixin TrashMixin on SourceBase {
   Future<Set<AvesEntry>> recoverUntrackedTrashItems() async {
     final newEntries = <AvesEntry>{};
 
-    final knownPaths = allEntries.map((v) => v.trashDetails?.path).nonNulls.toSet();
+    final entries = allEntries;
+    final knownPaths = entries.where((v) => v.trashed).map((v) => v.trashDetails?.path).nonNulls.toSet();
     final untrackedPaths = await storageService.getUntrackedTrashPaths(knownPaths);
     if (untrackedPaths.isNotEmpty) {
       debugPrint('Recovering ${untrackedPaths.length} untracked bin items');
+      final byUri = <String, AvesEntry>{};
+      for (final entry in entries) {
+        byUri.putIfAbsent(entry.uri, () => entry);
+      }
       final recoveryPath = pContext.join(androidFileUtils.picturesPath, AndroidFileUtils.recoveryDir);
       await Future.forEach(untrackedPaths, (untrackedPath) async {
         debugPrint('Recovering bin item at path=$untrackedPath');
@@ -61,7 +65,7 @@ mixin TrashMixin on SourceBase {
         );
 
         final uri = Uri.file(untrackedPath).toString();
-        final entry = allEntries.firstWhereOrNull((v) => v.uri == uri);
+        final entry = byUri[uri];
         if (entry != null) {
           // there is already a matching entry
           // but missing trash details, and possibly not marked as trash
@@ -72,7 +76,6 @@ mixin TrashMixin on SourceBase {
           entry.trashDetails = _buildTrashDetails(id);
           // persist
           await localMediaDb.updateEntry(id, entry);
-          await localMediaDb.updateTrash(id, entry.trashDetails);
         } else {
           // there is no matching entry
           AvesEntry? sourceEntry;

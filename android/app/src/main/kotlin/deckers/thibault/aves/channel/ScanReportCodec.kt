@@ -14,7 +14,7 @@ internal class ScanReportGroup(
     val evidence: Map<Long, List<FrameEvidence>> = emptyMap(),
 )
 
-private const val REPORT_TOO_LARGE = "扫描报告过大，请缩小扫描范围后重新扫描"
+internal const val REPORT_TOO_LARGE = "扫描报告过大，请缩小扫描范围后重新扫描"
 
 internal object ScanReportCodec : StandardMessageCodec() {
     private const val MAGIC = 0x4D435231 // MCR1, followed by length-prefixed StandardMessageCodec pages.

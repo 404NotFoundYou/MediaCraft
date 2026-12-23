@@ -411,6 +411,7 @@
     "settingsThumbnailShowFavouriteIcon": "顯示我的最愛圖示",
     "settingsThumbnailShowTagIcon": "顯示標籤圖示",
     "settingsThumbnailShowMotionPhotoIcon": "顯示動態相片圖示",
+    "settingsThumbnailShowFormat": "顯示格式",
     "settingsThumbnailShowRating": "顯示評分",
     "settingsThumbnailShowRawIcon": "顯示 raw 圖示",
     "settingsThumbnailShowVideoDuration": "顯示影片時間長度",

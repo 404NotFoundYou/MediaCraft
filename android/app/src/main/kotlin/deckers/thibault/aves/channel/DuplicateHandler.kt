@@ -38,7 +38,7 @@ class DuplicateHandler(
                     }
                     replySuccess(result, value)
                 } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                    replyError(result, "scan-failed", e.message ?: e.javaClass.simpleName)
+                    replyError(result, if (e.message == REPORT_TOO_LARGE) "report-too-large" else "scan-failed", e.message ?: e.javaClass.simpleName)
                 }
             }
             else -> result.notImplemented()

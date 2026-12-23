@@ -1,5 +1,6 @@
 import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/services/duplicate_service.dart';
+import 'package:aves/widgets/common/extensions/build_context.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
@@ -26,17 +27,17 @@ Future<void> showDuplicateFrames(BuildContext context, DuplicateGroup group, Dup
           return SizedBox(
             width: 80,
             height: 58,
-            child: bytes != null ? Image.memory(bytes, fit: BoxFit.contain) : Center(child: Text(state.connectionState == ConnectionState.done ? '读取失败' : '读取中')),
+            child: bytes != null ? Image.memory(bytes, fit: BoxFit.contain) : Center(child: Text(state.connectionState == ConnectionState.done ? context.l10n.duplicateReadFailed : context.l10n.duplicateReadingFrame)),
           );
         },
       ),
-      Text('${(time / 1000).toStringAsFixed(2)} 秒'),
+      Text(context.l10n.duplicateSeconds((time / 1000).toStringAsFixed(2))),
     ],
   );
   return showDialog<void>(
     context: context,
     builder: (context) => AlertDialog(
-      title: Text(group.fragment ? '片段对照' : '采样帧对照'),
+      title: Text(group.fragment ? context.l10n.duplicateClips : context.l10n.duplicateSamples),
       content: SizedBox(
         width: 390,
         height: 400,
@@ -45,15 +46,15 @@ Future<void> showDuplicateFrames(BuildContext context, DuplicateGroup group, Dup
           itemBuilder: (context, index) {
             final row = rows[index];
             return Semantics(
-              label: '参照项 ${reference.entryId}，对照项 ${row.member.entryId}',
+              label: context.l10n.duplicateFrameLabel(reference.entryId, row.member.entryId),
               child: Column(
                 children: [
-                  if (index == 0 || rows[index - 1].member != row.member) Text('${reference.path ?? reference.uri}\n对照 ${row.member.path ?? row.member.uri}', maxLines: 4, overflow: TextOverflow.ellipsis),
+                  if (index == 0 || rows[index - 1].member != row.member) Text(context.l10n.duplicateFramePaths(reference.path ?? reference.uri, row.member.path ?? row.member.uri), maxLines: 4, overflow: TextOverflow.ellipsis),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       Flexible(child: thumb(reference, row.frame.reference)),
-                      Text(row.frame.matched ? '匹配' : '有差异'),
+                      Text(row.frame.matched ? context.l10n.duplicateMatch : context.l10n.duplicateDifferent),
                       Flexible(child: thumb(row.member, row.frame.member)),
                     ],
                   ),
@@ -63,7 +64,7 @@ Future<void> showDuplicateFrames(BuildContext context, DuplicateGroup group, Dup
           },
         ),
       ),
-      actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
+      actions: [TextButton(onPressed: () => Navigator.pop(context), child: Text(context.l10n.duplicateClose))],
     ),
   );
 }

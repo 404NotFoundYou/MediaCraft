@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:collection';
+
 import 'package:aves/model/duplicates/duplicate_models.dart';
 import 'package:aves/services/duplicate_service.dart';
 import 'package:aves/widgets/duplicates/duplicate_selection.dart';
@@ -147,6 +150,66 @@ void main() {
     }
   });
 
+  for (final lastBatch in [false, true]) {
+    test('cancel during ${lastBatch ? 'final' : 'first'} upload only affects this scan and permits an immediate restart', () async {
+      final entries = List.generate(lastBatch ? 1 : 1025, (i) => FakeMediaStoreService.newImage('/DCIM', 'item$i', id: i + 1));
+      final started = Completer<void>();
+      final response = Completer<String>();
+      final calls = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        if (call.method == 'scan') {
+          if (started.isCompleted) return 'next';
+          started.complete();
+          return response.future;
+        }
+        if (call.method == 'scanStatus') return {'groups': [], 'issues': [], 'cancelled': call.arguments['id'] == 'first'};
+        expect(call.arguments['id'], 'first');
+        return null;
+      });
+      final service = DuplicateService();
+      final scan = service.scan(entries).single;
+      await started.future;
+      final cancellation = service.cancel();
+      response.complete('first');
+      await cancellation;
+      expect(((await scan) as DuplicateScanCompleted).result.cancelled, isTrue);
+      if (lastBatch) {
+        expect(calls, unorderedEquals(['scan', 'cancel', 'scanStatus']));
+      } else {
+        expect(calls, ['scan', 'discardScanUpload'], reason: 'do not submit the four remaining batches');
+      }
+      expect(((await service.scan([]).single) as DuplicateScanCompleted).result.cancelled, isFalse);
+      for (final entry in entries) {
+        entry.dispose();
+      }
+    });
+  }
+
+  for (final similar in [false, true]) {
+    test('${similar ? 'similar' : 'exact'} selection validates identity pairs in one pass without bypassing native verification', () async {
+      final items = List.generate(4096, (i) => DuplicateMember(entryId: i, uri: 'content://test/$i', sizeBytes: 3, dateModifiedMillis: null));
+      final members = _CountedMembers(items);
+      final group = DuplicateGroup(id: 'group', sizeBytes: 3, digest: 'digest', kind: similar ? 'image' : 'exact', members: members);
+      var calls = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls++;
+        expect(call.method, similar ? 'verifySimilarSelection' : 'verifySelection');
+        expect(call.arguments['members'], hasLength(items.length));
+        return {'valid': true, 'issues': []};
+      });
+      final service = DuplicateService();
+      final verify = similar ? service.verifySimilarSelection : service.verifySelection;
+      expect((await verify(group: group, keeper: items.first, deleteMembers: items.skip(1))).valid, isTrue);
+      expect(members.reads, lessThanOrEqualTo(items.length * 2));
+      const mismatched = DuplicateMember(entryId: 1, uri: 'content://test/2', sizeBytes: 3, dateModifiedMillis: null);
+      for (final invalid in [mismatched, items.first]) {
+        expect((await verify(group: group, keeper: items.first, deleteMembers: [invalid])).valid, isFalse);
+      }
+      expect(calls, 1, reason: 'neither crossed ID/URI pairs nor a selected keeper may reach native cleanup');
+    });
+  }
+
   test('empty verification is rejected without calling the platform', () async {
     var platformCalls = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
@@ -190,4 +253,26 @@ void main() {
       emitsError(isA<PlatformException>().having((error) => error.code, 'code', 'read-failed')),
     );
   });
+}
+
+class _CountedMembers extends ListBase<DuplicateMember> {
+  new(this._items);
+
+  final List<DuplicateMember> _items;
+  int reads = 0;
+
+  @override
+  int get length => _items.length;
+
+  @override
+  set length(int value) => throw UnsupportedError('read only');
+
+  @override
+  DuplicateMember operator [](int index) {
+    reads++;
+    return _items[index];
+  }
+
+  @override
+  void operator []=(int index, DuplicateMember value) => throw UnsupportedError('read only');
 }
